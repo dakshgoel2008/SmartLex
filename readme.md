@@ -1,4 +1,5 @@
 # SmartLex
+https://github.com/user-attachments/assets/6e6dfe58-4e99-4576-8e03-5778a187e667
 
 **Search inside your files, including the text in your screenshots and photos.**
 
