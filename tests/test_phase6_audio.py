@@ -1,16 +1,18 @@
 """Audio search tests: the background speech pass, its cache, and the catalog columns it uses."""
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import wave
 from pathlib import Path
 from unittest import mock
 
-from smartlex.core import config, media_extractors, processor
+from smartlex.core import config, fast_speech, media_extractors, processor
 from smartlex.core.catalog import CatalogDB
 from smartlex.core.media_extractors import (
     get_asr_engine_id,
@@ -278,6 +280,139 @@ class TestWhisperBackend(unittest.TestCase):
         run_audio_asr("a.wav")
         self.whisper.model.detect_language.assert_not_called()
         self.assertEqual(self.whisper.chunk_length, media_extractors.SHORT_CHUNK_SECONDS)
+
+
+class TestFastSpeech(unittest.TestCase):
+    """The choice of model and the transcript, with the models themselves replaced."""
+
+    def setUp(self):
+        register_asr_backend(None)
+        retry_failed_asr_model()
+        self.settings = {"ASR_ENABLED": True, "ASR_MODEL": config.FAST_SPEECH, "ASR_LANGUAGE": ""}
+        self.detected_language = "en"
+        self.loaded = []
+        # Five one-second segments, ten seconds apart: more than one batch.
+        self.spans = [
+            {"start": s * fast_speech.SAMPLE_RATE, "end": (s + 1) * fast_speech.SAMPLE_RATE}
+            for s in range(0, 50, 10)
+        ]
+        fake_package = types.ModuleType("faster_whisper")
+        fake_package.decode_audio = mock.Mock(return_value=[0.0] * 50 * fast_speech.SAMPLE_RATE)
+        self.fake_av = mock.MagicMock()
+        self.fake_av.open.return_value.__enter__.return_value.streams.audio = ["track"]
+        for patcher in (
+            mock.patch.dict(sys.modules, {"faster_whisper": fake_package, "av": self.fake_av}),
+            mock.patch.object(fast_speech, "is_installed", return_value=True),
+            mock.patch.object(fast_speech, "_find_speech", side_effect=lambda audio: self.spans),
+            mock.patch.object(
+                fast_speech, "_detect_language", side_effect=lambda audio, spans: self.detected_language
+            ),
+            mock.patch.object(fast_speech, "_load_recognizer", side_effect=self.load_recognizer),
+            mock.patch.object(fast_speech, "_load_language_detector"),
+            mock.patch.object(media_extractors, "load_config", return_value=self.settings),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def load_recognizer(self, model):
+        self.loaded.append(model)
+        recognizer = mock.Mock()
+        recognizer.recognize.side_effect = lambda clips, sample_rate: ["hello"] * len(clips)
+        return recognizer
+
+    def test_every_segment_gets_its_own_timestamp(self):
+        self.assertEqual(
+            run_audio_asr("a.wav"),
+            "[00:00] hello\n[00:10] hello\n[00:20] hello\n[00:30] hello\n[00:40] hello",
+        )
+
+    def test_detected_language_picks_the_model(self):
+        for language, model in (
+            ("en", fast_speech.EUROPEAN_MODEL),
+            ("hi", fast_speech.HINDI_MODEL),
+            ("ur", fast_speech.HINDI_MODEL),
+        ):
+            self.loaded.clear()
+            self.detected_language = language
+            run_audio_asr("a.wav")
+            self.assertEqual(self.loaded, [model])
+
+    def test_chosen_language_skips_detection(self):
+        self.settings["ASR_LANGUAGE"] = "hi"
+        run_audio_asr("a.wav")
+        self.assertEqual(self.loaded, [fast_speech.HINDI_MODEL])
+        fast_speech._detect_language.assert_not_called()
+
+    def test_unsupported_language_is_skipped_instead_of_misheard(self):
+        self.detected_language = "ja"
+        self.assertEqual(run_audio_asr("a.wav"), "")
+        self.assertEqual(self.loaded, [])
+
+    def test_recording_without_speech_loads_no_model(self):
+        self.spans = []
+        self.assertEqual(run_audio_asr("a.wav"), "")
+        self.assertEqual(self.loaded, [])
+        fast_speech._detect_language.assert_not_called()
+
+    def test_cancel_returns_none_instead_of_a_partial_transcript(self):
+        answers = iter([False, False, True])
+        self.assertIsNone(run_audio_asr("a.wav", should_cancel=lambda: next(answers)))
+
+    def test_engine_id_changes_with_the_language(self):
+        self.assertEqual(get_asr_engine_id(), fast_speech.ENGINE_ID)
+        self.settings["ASR_LANGUAGE"] = "hi"
+        self.assertEqual(get_asr_engine_id(), f"{fast_speech.ENGINE_ID}-hi")
+
+    def test_failed_download_stops_the_engine_until_retried(self):
+        with mock.patch.object(fast_speech, "prepare", side_effect=OSError("no network")):
+            self.assertFalse(prepare_asr_model())
+        self.assertEqual(get_asr_engine_id(), "")
+        retry_failed_asr_model()
+        self.assertTrue(prepare_asr_model())
+        self.assertEqual(get_asr_engine_id(), fast_speech.ENGINE_ID)
+
+    def test_missing_package_means_no_engine(self):
+        fast_speech.is_installed.return_value = False
+        self.assertEqual(get_asr_engine_id(), "")
+
+
+@unittest.skipUnless(sys.platform == "linux", "thread priorities are set on Linux only")
+class TestSpeechPriority(AudioTestCase):
+    def test_only_the_transcribing_thread_gets_a_low_priority(self):
+        before = os.getpriority(os.PRIO_PROCESS, threading.get_native_id())
+        priorities = []
+        register_asr_backend(
+            lambda path: priorities.append(os.getpriority(os.PRIO_PROCESS, threading.get_native_id())) or "hi"
+        )
+        sync = threading.Thread(target=self.sync, args=([self.make_wav("meeting")],))
+        sync.start()
+        sync.join()
+        self.assertEqual(priorities, [10])
+        self.assertEqual(os.getpriority(os.PRIO_PROCESS, threading.get_native_id()), before)
+
+
+class TestTimestampsInTheIndex(AudioTestCase):
+    def test_phrase_spoken_across_two_lines_is_found(self):
+        transcript = "[Audio WAV 16000Hz]\n[00:05] the quarterly\n[01:02:08] budget was approved"
+        self.engine.add_documents_batch([("/a.wav", 1, 10, "hash-a", transcript)])
+
+        hits = self.engine.search('"quarterly budget"')
+        self.assertEqual([hit["path"] for hit in hits], ["/a.wav"])
+        self.assertIn("[00:05]", hits[0]["snippet"])
+        self.assertEqual(self.engine.catalog.get_document_text("/a.wav"), transcript)
+
+    def test_times_in_other_files_stay_searchable(self):
+        self.engine.add_documents_batch([("/chat.txt", 1, 10, "hash-b", "[09:47] see you there")])
+        self.assertEqual(self.search_paths("47"), ["/chat.txt"])
+
+    def test_phrases_still_match_after_a_rebuild_from_the_catalog(self):
+        wav = self.make_wav("meeting")
+        self.engine.add_documents_batch(
+            [(str(wav), 1, 10, "hash-a", "[00:05] the quarterly\n[00:08] budget")]
+        )
+        rebuilt = SmartLexEngine(self.engine.index_file, self.engine.catalog.db_path)
+        processor._rebuild_index_from_catalog(rebuilt)
+        self.assertEqual([hit["path"] for hit in rebuilt.search('"quarterly budget"')], [str(wav)])
 
 
 class TestSpeechIsOptIn(unittest.TestCase):

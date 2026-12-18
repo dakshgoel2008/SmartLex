@@ -70,13 +70,13 @@ def get_available_drives() -> List[str]:
 def scan_dir_parallel(root_path: str, extensions: List[str], progress_callback=None) -> List[str]:
     """Scans `root_path` in C++, returning paths with user folders and newest files first."""
     if progress_callback:
-        progress_callback(f"Scanning {root_path} with C++20 parallel scanner...")
+        progress_callback(f"Looking for files in {root_path}...")
 
     records = scan_directories([str(root_path)], list(extensions), 8)
     paths = [rec[0] for rec in records]
 
     if progress_callback:
-        progress_callback(f"Scanned {root_path}: found {len(paths)} files.")
+        progress_callback(f"Found {len(paths):,} files in {root_path}")
     return paths
 
 
@@ -86,7 +86,7 @@ def scan_all_drives(extensions, num_processes, output_folder, progress_callback=
 
     for drive in drives:
         if progress_callback:
-            progress_callback(f"Starting C++20 scan on {drive}")
+            progress_callback(f"Looking for files in {drive}...")
 
         start_time = time.time()
         files = scan_dir_parallel(drive, extensions, progress_callback)
@@ -98,7 +98,7 @@ def scan_all_drives(extensions, num_processes, output_folder, progress_callback=
 
     total_files = len(all_found_files)
     if progress_callback:
-        progress_callback(f"Scan complete. Found {total_files} total files.")
+        progress_callback(f"Found {total_files:,} files")
 
     out_dir = Path(output_folder)
     out_dir.mkdir(parents=True, exist_ok=True)

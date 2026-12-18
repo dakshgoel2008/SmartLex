@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -6,6 +7,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from smartlex.core.catalog import CatalogDB
 from smartlex.core.logger import setup_logger
+from smartlex.core.text_extraction import has_line_timestamps
 
 logger = setup_logger(__name__)
 
@@ -48,6 +50,10 @@ def _clean_text(text: str) -> str:
     return text or ""
 
 
+# "[02:18]" or "[01:02:18]" at the start of a transcript or subtitle line.
+_LINE_TIMESTAMP_PATTERN = re.compile(r"^\[(?:\d{1,2}:)?\d{1,2}:\d{2}\]", re.MULTILINE)
+
+
 class SmartLexEngine:
     """Search engine combining the C++ inverted index with the SQLite catalog."""
 
@@ -70,6 +76,15 @@ class SmartLexEngine:
                 added += 1
         return added
 
+    def index_text(self, path: str, text: str, mtime_ns: int, file_size: int) -> int:
+        """Adds a document to the C++ index only. Line timestamps are left out, because they
+        would break up phrases spoken across two lines; snippets still show them.
+        """
+        text = _clean_text(text)
+        if has_line_timestamps(path):
+            text = _LINE_TIMESTAMP_PATTERN.sub("", text)
+        return self.native_index.add_document(path, text, mtime_ns, file_size)
+
     def add_or_update_document(
         self,
         path: str,
@@ -88,7 +103,7 @@ class SmartLexEngine:
                 mtime_ns, file_size = stat_info
 
         raw_text = _clean_text(raw_text)
-        doc_id = self.native_index.add_document(path, raw_text, mtime_ns, file_size)
+        doc_id = self.index_text(path, raw_text, mtime_ns, file_size)
 
         if save_to_catalog:
             if not content_hash:
@@ -120,7 +135,7 @@ class SmartLexEngine:
                 return True
 
         self.native_index.remove_document(old_path)
-        self.native_index.add_document(new_path, _clean_text(cached_text), new_mtime_ns, file_size)
+        self.index_text(new_path, cached_text, new_mtime_ns, file_size)
         return True
 
     def add_documents_batch(
@@ -140,7 +155,7 @@ class SmartLexEngine:
             for path, mtime_ns, file_size, content_hash, raw_text in records
         ]
         for path, mtime_ns, file_size, _content_hash, raw_text in cleaned:
-            self.native_index.add_document(path, raw_text, mtime_ns, file_size)
+            self.index_text(path, raw_text, mtime_ns, file_size)
 
         self.catalog.upsert_documents_batch(cleaned, ocr_engine=ocr_engine, asr_engine=asr_engine)
         return len(cleaned)
@@ -196,7 +211,7 @@ class SmartLexEngine:
         return self.native_index.save_binary(target)
 
     def load(self, index_file: Optional[str] = None) -> bool:
-        """Loads the .slex index, then adds catalog rows written after it was last saved."""
+        """Loads the .slex index, then applies catalog changes made after it was last saved."""
         target = str(index_file or self.index_file)
         if not Path(target).exists():
             return False
@@ -205,8 +220,18 @@ class SmartLexEngine:
             return False
         for path, mtime_ns, file_size, text in self.catalog.iter_documents_updated_after(saved_at):
             if os.path.exists(path):
-                self.native_index.add_document(path, _clean_text(text), mtime_ns, file_size)
+                self.index_text(path, text, mtime_ns, file_size)
+        self._drop_deleted_files()
         return True
+
+    def _drop_deleted_files(self) -> None:
+        """Removes files deleted after the last save; only the catalog recorded that."""
+        cataloged = self.catalog.get_all_metadata()
+        if not cataloged:
+            return  # A legacy index without a catalog
+        for path in self.native_index.get_all_paths():
+            if path not in cataloged and not os.path.exists(path):
+                self.native_index.remove_document(path)
 
     # Dictionary-style interface for legacy callers
 

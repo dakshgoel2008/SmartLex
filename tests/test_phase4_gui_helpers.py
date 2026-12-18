@@ -6,15 +6,20 @@ from pathlib import Path
 
 from smartlex.core.native_engine import NativeIndex
 from smartlex.gui.file_actions import build_open_command, build_reveal_command
+from smartlex.gui.preview_text import document_passages, transcript_passages
 from smartlex.gui.result_formatting import (
     CATEGORY_EXTENSIONS,
     FILTER_CATEGORIES,
     build_search_query,
+    clean_snippet,
     describe_file,
+    describe_progress,
     format_file_size,
     get_file_category,
     highlight_snippet_html,
     parse_indexing_progress,
+    short_folder,
+    split_place,
 )
 
 
@@ -115,8 +120,45 @@ class TestPhase4GuiHelpers(unittest.TestCase):
         self.assertEqual(parse_indexing_progress("Indexing contents: 300/250 files"), (250, 250))
         self.assertEqual(parse_indexing_progress("Transcribing audio: 3/12 files..."), (3, 12))
         self.assertIsNone(parse_indexing_progress("Indexing contents: 0/0 files"))
-        self.assertIsNone(parse_indexing_progress("Scanning /home with C++20 parallel scanner..."))
-        self.assertIsNone(parse_indexing_progress("Saving compressed binary index to disk..."))
+        self.assertIsNone(parse_indexing_progress("Looking for files in /home..."))
+        self.assertIsNone(parse_indexing_progress("Saving..."))
+
+    def test_progress_messages_are_reworded(self):
+        self.assertEqual(
+            describe_progress("Transcribing audio: 3/13 files (lecture.mp4 40%)..."), "Listening to recordings, 3 of 13"
+        )
+        self.assertEqual(describe_progress("Saving..."), "Saving")
+
+    def test_folders_in_the_home_folder_are_shortened(self):
+        self.assertEqual(short_folder(str(Path.home() / "Music" / "Live")), str(Path("Music/Live")))
+        self.assertEqual(short_folder(str(Path.home())), "Home folder")
+        self.assertEqual(short_folder("/elsewhere/files"), "/elsewhere/files")
+
+    def test_snippets_lose_technical_notes(self):
+        self.assertEqual(split_place("[Page 3] ...some words"), ("Page 3", "...some words"))
+        self.assertEqual(split_place("plain words"), ("", "plain words"))
+        self.assertEqual(clean_snippet("[Audio WAV 11025Hz 1ch [00:24]] [00:04] hello", True), "hello")
+        # In code "[10:20]" is not a time
+        self.assertEqual(clean_snippet("rows[10:20]"), "rows[10:20]")
+
+    def test_transcript_preview_centres_on_the_best_line(self):
+        text = "\n".join(f"[00:{i:02d}] line {i}" for i in range(30)) + "\n[01:02:03] the final budget"
+        passages = transcript_passages(text, ["final", "budget"])
+        self.assertEqual([p.text for p in passages], ["line 28", "line 29", "the final budget"])
+        self.assertEqual((passages[-1].place, passages[-1].start_seconds), ("1:02:03", 3723))
+        self.assertEqual([p.is_match for p in passages], [False, False, True])
+        self.assertEqual(transcript_passages("no timestamps", ["no"]), [])
+
+    def test_document_preview_prefers_passages_with_more_words(self):
+        filler = "filler " * 100
+        text = f"[Page 1] budget {filler}[Page 2] the final budget {filler}"
+        passages = document_passages(text, ["final", "budget"])
+        self.assertEqual([p.place for p in passages], ["Page 1", "Page 2"])
+        self.assertIn("the final budget", passages[1].text)
+        self.assertNotIn("[Page", passages[1].text)
+        # Without matched words the preview is the beginning of the file
+        self.assertTrue(document_passages(text, [])[0].text.startswith("budget filler"))
+        self.assertEqual(document_passages("", ["budget"]), [])
 
     def test_open_and_reveal_commands_per_platform(self):
         path = "/home/user/My Docs/report.pdf"

@@ -250,6 +250,11 @@ def is_media_file(file_path: str) -> bool:
     return ext in AUDIO_EXTENSIONS or ext in VIDEO_EXTENSIONS
 
 
+def has_line_timestamps(file_path: str) -> bool:
+    """True if this kind of file is read as "[MM:SS] text" lines."""
+    return is_media_file(file_path) or Path(file_path).suffix.lower() in SUBTITLE_EXTENSIONS
+
+
 def extract_text_from_file(
     file_path: str, include_ocr: bool = True, include_asr: bool = True
 ) -> str:

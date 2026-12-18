@@ -39,7 +39,7 @@ class IndexingThread(QThread):
             if self._is_cancelled:
                 return
 
-            self._emit_progress("Scanning drives with C++20 parallel scanner...")
+            self._emit_progress("Looking for new files...")
             batch_files = scan_all_drives(
                 extensions=self.cfg["SUPPORTED_FORMATS"],
                 num_processes=self.cfg["NUM_PROCESSES"],
@@ -76,7 +76,7 @@ class IndexingThread(QThread):
                 return
 
             # Save compressed binary index (.slex)
-            self._emit_progress("Saving compressed binary index to disk...")
+            self._emit_progress("Saving...")
             index_target = self.cfg.get("INDEX_FILE", self.cfg["OUTPUT_FILE"])
             save_index(engine, index_target)
 
@@ -96,7 +96,7 @@ class IndexingThread(QThread):
             os.replace(temp_path, autocomplete_path)
 
             self._emit_progress(
-                f"Ready — {len(engine)} files indexed & live watcher active"
+                f"{len(engine):,} files ready to search"
             )
             self.finished_signal.emit(engine, words)
             logger.info(
@@ -115,4 +115,3 @@ class IndexingThread(QThread):
     def _emit_error(self, message):
         logger.error(message)
         self.error_signal.emit(message)
-        self.progress.emit(f"ERROR: {message}")

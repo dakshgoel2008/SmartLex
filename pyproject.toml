@@ -38,7 +38,8 @@ dependencies = [
 
 [project.optional-dependencies]
 # faster-whisper 1.2.1 passes an argument that av 19 removed, so every decode would fail.
-audio = ["faster-whisper>=1.2.1", "av<19"]
+# onnx-asr changes its API between minor versions; 0.12 is the last one for Python 3.10.
+audio = ["faster-whisper>=1.2.1", "av<19", "onnx-asr>=0.12,<0.13"]
 
 [project.urls]
 Homepage = "https://github.com/dakshgoel2008/SmartLex"
@@ -50,6 +51,9 @@ smartlex-cli = "smartlex.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"smartlex.gui" = ["assets/*.png"]
 
 [tool.cibuildwheel]
 # Only platforms where every dependency (PyQt5, onnxruntime, opencv) has wheels.

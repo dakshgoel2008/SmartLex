@@ -12,6 +12,7 @@ from smartlex.core.media_extractors import (
     find_and_parse_sidecar_subtitles,
     get_asr_engine_id,
     get_ocr_engine_id,
+    lower_thread_priority,
     prepare_asr_model,
     read_image_metadata,
     retry_failed_asr_model,
@@ -97,7 +98,7 @@ def _read_paths_from_batch_files(batch_files: List[str]) -> List[str]:
 def _rebuild_index_from_catalog(engine: SmartLexEngine) -> None:
     for path, mtime_ns, file_size, text in engine.catalog.iter_all_documents():
         if os.path.exists(path):
-            engine.native_index.add_document(path, text, mtime_ns, file_size)
+            engine.index_text(path, text, mtime_ns, file_size)
 
 
 def _ocr_image_record(path: str, ocr_text_by_hash: Dict[str, str]) -> Optional[Record]:
@@ -246,6 +247,7 @@ def run_asr_pass(
     logger.info(f"Transcribing {len(pending)} audio/video file(s) with {asr_engine}.")
     if progress_callback:
         progress_callback("Preparing the speech model (downloaded once on first use)...")
+    lower_thread_priority()
     if not prepare_asr_model(should_cancel):
         return 0
     if progress_callback:
@@ -328,7 +330,7 @@ def process_all_batches(
             logger.info(f"Tier-0: {tier0_added} file(s) searchable by file name.")
             if progress_callback:
                 progress_callback(
-                    f"Tier-0 ready: {len(engine)} files searchable by name! Extracting contents..."
+                    f"{len(engine):,} files can be searched by name. Reading their contents..."
                 )
             if on_tier_ready:
                 on_tier_ready(engine)
@@ -365,7 +367,7 @@ def process_all_batches(
             f"Index up-to-date ({len(unchanged)} unchanged, {len(moved)} moved, {len(deleted)} deleted)."
         )
         if progress_callback:
-            progress_callback(f"Index up-to-date ({len(engine)} files ready)")
+            progress_callback(f"{len(engine):,} files are up to date")
         if on_tier_ready:
             on_tier_ready(engine)
 

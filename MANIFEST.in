@@ -5,4 +5,4 @@ include CMakeLists.txt
 recursive-include cpp/include *.hpp
 recursive-include cpp/src *.cpp
 recursive-include cpp/bindings *.cpp
-
+recursive-include src/smartlex/gui/assets *.png

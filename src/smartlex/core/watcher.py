@@ -259,7 +259,13 @@ class RealTimeFileWatcher:
             return
 
         self._stop_event.clear()
+        self._worker_thread = threading.Thread(
+            target=self._background_loop, name="SmartLexWatcher", daemon=True
+        )
+        self._worker_thread.start()
 
+    def _start_observer(self) -> None:
+        """Registers every folder with the system, which takes seconds for a large home folder."""
         if HAS_WATCHDOG and self.watch_roots:
             watcher_self = self
 
@@ -281,22 +287,31 @@ class RealTimeFileWatcher:
                         watcher_self.notify_moved(event.src_path, event.dest_path)
 
             try:
-                self._observer = Observer()
+                observer = Observer()
                 handler = _Handler()
                 for root in self.watch_roots:
-                    self._observer.schedule(handler, root, recursive=True)
-                self._observer.start()
+                    observer.schedule(handler, root, recursive=True)
+                observer.start()
+                self._observer = observer
                 logger.info(f"[Watcher] Started OS watchdog on {len(self.watch_roots)} root(s).")
             except Exception as e:
                 logger.warning(f"[Watcher] Watchdog init failed ({e}); using C++20 delta monitor.")
                 self._observer = None
 
-        self._worker_thread = threading.Thread(
-            target=self._background_loop, name="SmartLexWatcher", daemon=True
-        )
-        self._worker_thread.start()
+    def _catch_up(self, since_ns: int) -> None:
+        """Picks up files saved while the observer was starting."""
+        for path, mtime_ns, *_ in scan_directories(self.watch_roots, list(self.supported_extensions), 4):
+            if mtime_ns >= since_ns:
+                self.notify_created_or_modified(path)
 
     def _background_loop(self) -> None:
+        started_ns = time.time_ns()
+        self._start_observer()
+        try:
+            self._catch_up(started_ns)
+        except Exception as e:
+            logger.error(f"[Watcher] Could not look for files saved during startup: {e}")
+
         last_delta_scan = time.monotonic()
         while not self._stop_event.is_set():
             try:

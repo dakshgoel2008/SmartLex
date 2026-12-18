@@ -9,6 +9,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import wave
@@ -16,9 +17,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from smartlex.core.config import load_config
+from smartlex.core import fast_speech
+from smartlex.core.config import FAST_SPEECH, load_config
 from smartlex.core.logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -1097,10 +1099,14 @@ ASR_BATCH_SIZE = 1
 SHORT_CHUNK_LANGUAGES = {"hi", "ur"}
 SHORT_CHUNK_SECONDS = 15
 
+# The xet download path stalled forever at 0 bytes on a real install.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 _whisper_pipeline = None
 _whisper_model_name = ""
-_whisper_failed = False
-_whisper_lock = threading.Lock()
+_asr_model_failed = False
+# Held while a speech model loads or transcribes, so only one does at a time.
+_asr_lock = threading.Lock()
 
 
 def _installed_faster_whisper_version() -> str:
@@ -1114,11 +1120,11 @@ def _installed_faster_whisper_version() -> str:
 
 
 def is_asr_installed() -> bool:
-    return bool(_installed_faster_whisper_version())
+    return fast_speech.is_installed()
 
 
 def asr_model_failed() -> bool:
-    return _whisper_failed
+    return _asr_model_failed
 
 
 def get_asr_engine_id() -> str:
@@ -1127,29 +1133,36 @@ def get_asr_engine_id() -> str:
     """
     if _custom_asr_backend is not None:
         return "custom"
-    version = _installed_faster_whisper_version()
     settings = load_config()
-    if version and not _whisper_failed and settings["ASR_ENABLED"]:
+    if _asr_model_failed or not settings["ASR_ENABLED"]:
+        return ""
+
+    if settings["ASR_MODEL"] == FAST_SPEECH:
+        if not fast_speech.is_installed():
+            return ""
+        engine = fast_speech.ENGINE_ID
+    else:
+        version = _installed_faster_whisper_version()
+        if not version:
+            return ""
         engine = f"faster-whisper-{version}-{settings['ASR_MODEL']}"
-        return f"{engine}-{settings['ASR_LANGUAGE']}" if settings["ASR_LANGUAGE"] else engine
-    return ""
+    return f"{engine}-{settings['ASR_LANGUAGE']}" if settings["ASR_LANGUAGE"] else engine
 
 
 def retry_failed_asr_model() -> None:
     """Lets the next load try again, so a failed download does not last until a restart."""
-    global _whisper_failed
-    _whisper_failed = False
+    global _asr_model_failed
+    _asr_model_failed = False
 
 
 def _get_whisper_pipeline(model_name: str):
-    """Loads the shared model on first use. Call with _whisper_lock held."""
-    global _whisper_pipeline, _whisper_model_name, _whisper_failed
-    if _whisper_failed:
+    """Loads the shared model on first use. Call with _asr_lock held."""
+    global _whisper_pipeline, _whisper_model_name, _asr_model_failed
+    if _asr_model_failed:
         return None
     if _whisper_pipeline is None or _whisper_model_name != model_name:
         try:
-            # The xet download path stalled forever at 0 bytes on a real install.
-            os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+            fast_speech.unload()
             from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
 
             # One thread per physical core; hyper-threads add little to this workload.
@@ -1163,9 +1176,32 @@ def _get_whisper_pipeline(model_name: str):
             _whisper_model_name = model_name
         except Exception as e:
             _whisper_pipeline = None
-            _whisper_failed = True
+            _asr_model_failed = True
             logger.warning(f"Speech model {model_name} could not be loaded, audio is not transcribed: {e}")
     return _whisper_pipeline
+
+
+def _prepare_fast_speech(language: str) -> None:
+    """Loads the fast speech models. Call with _asr_lock held."""
+    global _whisper_pipeline, _asr_model_failed
+    _whisper_pipeline = None
+    try:
+        fast_speech.prepare(language)
+    except Exception as e:
+        _asr_model_failed = True
+        logger.warning(f"The fast speech models could not be loaded, audio is not transcribed: {e}")
+
+
+def lower_thread_priority() -> None:
+    """Lets other programs go first. Model threads started by this thread inherit it.
+    Only Linux has a priority per thread; elsewhere this would slow the whole app down.
+    """
+    if sys.platform != "linux":
+        return
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+    except OSError as e:
+        logger.debug(f"Could not lower the thread priority: {e}")
 
 
 def prepare_asr_model(should_cancel: Optional[Callable[[], bool]] = None) -> bool:
@@ -1176,8 +1212,13 @@ def prepare_asr_model(should_cancel: Optional[Callable[[], bool]] = None) -> boo
         return True
 
     def load() -> None:
-        with _whisper_lock:
-            _get_whisper_pipeline(load_config()["ASR_MODEL"])
+        lower_thread_priority()
+        settings = load_config()
+        with _asr_lock:
+            if settings["ASR_MODEL"] == FAST_SPEECH:
+                _prepare_fast_speech(settings["ASR_LANGUAGE"])
+            else:
+                _get_whisper_pipeline(settings["ASR_MODEL"])
 
     loader = threading.Thread(target=load, name="SmartLexSpeechModel", daemon=True)
     loader.start()
@@ -1185,7 +1226,7 @@ def prepare_asr_model(should_cancel: Optional[Callable[[], bool]] = None) -> boo
         if should_cancel is not None and should_cancel():
             return False
         loader.join(0.2)
-    return not _whisper_failed
+    return not _asr_model_failed
 
 
 def _has_audio_track(file_path: str) -> bool:
@@ -1195,12 +1236,47 @@ def _has_audio_track(file_path: str) -> bool:
         return bool(container.streams.audio)
 
 
+def _build_transcript(
+    segments: Iterable,
+    duration: float,
+    should_cancel: Optional[Callable[[], bool]],
+    on_progress: Optional[Callable[[float], None]],
+) -> Optional[str]:
+    """Joins segments into "[MM:SS] text" lines. Returns None if cancelled."""
+    lines = []
+    for segment in segments:
+        if should_cancel is not None and should_cancel():
+            return None
+        text = segment.text.strip()
+        if text:
+            lines.append(f"{format_timestamp(segment.start)} {text}")
+        if on_progress is not None and duration:
+            on_progress(min(1.0, segment.end / duration))
+    return "\n".join(lines)
+
+
+def _transcribe_with_fast_speech(
+    file_path: str,
+    should_cancel: Optional[Callable[[], bool]],
+    on_progress: Optional[Callable[[float], None]],
+) -> Optional[str]:
+    with _asr_lock:
+        from faster_whisper import decode_audio  # type: ignore
+
+        if not _has_audio_track(file_path):
+            return ""
+        audio = decode_audio(file_path, sampling_rate=fast_speech.SAMPLE_RATE)
+        segments = fast_speech.transcribe(audio, load_config()["ASR_LANGUAGE"])
+        duration = len(audio) / fast_speech.SAMPLE_RATE
+        return _build_transcript(segments, duration, should_cancel, on_progress)
+
+
 def _transcribe_with_whisper(
     file_path: str,
     should_cancel: Optional[Callable[[], bool]],
     on_progress: Optional[Callable[[float], None]],
 ) -> Optional[str]:
-    with _whisper_lock:
+    with _asr_lock:
         settings = load_config()
         pipeline = _get_whisper_pipeline(settings["ASR_MODEL"])
         if pipeline is None:
@@ -1220,16 +1296,7 @@ def _transcribe_with_whisper(
             language=language,
             chunk_length=SHORT_CHUNK_SECONDS if language in SHORT_CHUNK_LANGUAGES else None,
         )
-        lines = []
-        for segment in segments:
-            if should_cancel is not None and should_cancel():
-                return None
-            text = segment.text.strip()
-            if text:
-                lines.append(f"{format_timestamp(segment.start)} {text}")
-            if on_progress is not None and info.duration:
-                on_progress(min(1.0, segment.end / info.duration))
-    return "\n".join(lines)
+        return _build_transcript(segments, info.duration, should_cancel, on_progress)
 
 
 def run_audio_asr(
@@ -1250,8 +1317,10 @@ def run_audio_asr(
 
     if not get_asr_engine_id():
         return None
+    use_fast_speech = load_config()["ASR_MODEL"] == FAST_SPEECH
+    transcribe = _transcribe_with_fast_speech if use_fast_speech else _transcribe_with_whisper
     try:
-        return _transcribe_with_whisper(file_path, should_cancel, on_progress)
+        return transcribe(file_path, should_cancel, on_progress)
     except Exception as e:
         logger.warning(f"Could not transcribe {file_path}: {e}")
         return None

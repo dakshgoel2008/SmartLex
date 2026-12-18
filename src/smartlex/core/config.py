@@ -1,14 +1,35 @@
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 CONFIG_FILE = Path("config.json")
 USER_DATA_DIR = Path.home() / ".smartlex"
 
-# Speech-to-text choices shown in the app: label -> (Whisper model, download size)
-SPEECH_QUALITIES = {
-    "Best quality": ("large-v3-turbo", "1.6 GB"),
-    "Balanced": ("small", "460 MB"),
-    "Fast, English only": ("base", "140 MB"),
+# ASR_MODEL value that selects the models in fast_speech.py; any other value is a Whisper model.
+FAST_SPEECH = "fast"
+
+
+class SpeechQuality(NamedTuple):
+    """One speech-to-text choice shown in the settings."""
+
+    name: str
+    about: str
+    model: str
+    download_size: str
+
+
+SPEECH_QUALITIES = (
+    SpeechQuality("Fast", "European languages and Hindi", FAST_SPEECH, "up to 900 MB"),
+    SpeechQuality("Best quality for English", "Slower, and better with noisy recordings", "large-v3-turbo", "1.6 GB"),
+    SpeechQuality("Balanced", "Most languages, medium speed", "small", "460 MB"),
+    SpeechQuality("Smallest", "English only", "base", "140 MB"),
+)
+
+# Spoken languages shown in the app: label -> language code, where "" detects it per file
+SPEECH_LANGUAGES = {
+    "Automatic": "",
+    "English": "en",
+    "Hindi": "hi",
 }
 
 DEFAULT_CONFIG = {
@@ -74,9 +95,11 @@ DEFAULT_CONFIG = {
     "AUTOCOMPLETE_FILE": "autocomplete_words.json",
     # Speech-to-text is opt-in because its model is downloaded on first use.
     "ASR_ENABLED": False,
-    "ASR_MODEL": "large-v3-turbo",
+    "ASR_MODEL": FAST_SPEECH,
     # Language code such as "hi" or "en"; empty detects it per file.
     "ASR_LANGUAGE": "",
+    # "light", "dark" or empty to follow the system.
+    "APPEARANCE": "",
 }
 
 

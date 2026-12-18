@@ -222,6 +222,43 @@ class TestPhase2ZeroWaitAndWatcher(unittest.TestCase):
             self.assertIsNone(watcher._observer)
             watcher.stop()
 
+    def test_files_saved_while_the_watcher_starts_are_indexed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = SmartLexEngine(
+                index_file=os.path.join(tmpdir, "index.slex"),
+                catalog_file=os.path.join(tmpdir, "catalog.db"),
+            )
+            watcher = RealTimeFileWatcher(
+                engine=engine, watch_roots=[tmpdir], supported_extensions=[".txt"], debounce_seconds=0.05
+            )
+            note = Path(tmpdir) / "note.txt"
+            # Stands in for the seconds the system watcher needs on a large home folder
+            watcher._start_observer = lambda: note.write_text("saved during startup", encoding="utf-8")
+            watcher.start()
+            deadline = time.monotonic() + 5.0
+            while str(note) not in search("startup", engine) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            watcher.stop()
+            self.assertEqual(search("startup", engine), [str(note)])
+
+    def test_loading_drops_files_deleted_after_the_last_save(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            files = {"index_file": os.path.join(tmpdir, "index.slex"), "catalog_file": os.path.join(tmpdir, "c.db")}
+            kept, deleted = Path(tmpdir) / "kept.txt", Path(tmpdir) / "deleted.txt"
+            engine = SmartLexEngine(**files)
+            for path in (kept, deleted):
+                path.write_text("shared words", encoding="utf-8")
+                engine.add_or_update_document(str(path), "shared words")
+            engine.save()
+
+            # The catalog records the deletion at once, but the app closes before saving the index
+            deleted.unlink()
+            engine.remove_documents([str(deleted)])
+
+            reloaded = SmartLexEngine(**files)
+            reloaded.load()
+            self.assertEqual(search("shared", reloaded), [str(kept)])
+
     def test_concurrent_multithreaded_search_and_indexing(self):
         """
         Stress-tests C++20 `std::shared_mutex` reader-writer lock by running

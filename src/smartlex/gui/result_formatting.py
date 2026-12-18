@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Iterable, Optional, Pattern, Sequence, Tuple
 
 
 CATEGORY_EXTENSIONS = {
@@ -34,34 +34,19 @@ CATEGORY_DISPLAY_NAMES = {
     "": "File",
 }
 
-CATEGORY_ICONS = {
-    "doc": "",
-    "sheet": "",
-    "slide": "",
-    "image": "",
-    "audio": "",
-    "video": "",
-    "code": "",
-    "": "",
-}
-
 
 @dataclass(frozen=True)
 class FilterCategory:
     """One filter pill shown under the search bar."""
 
-    key: str    
-    label: str  
-
-    @property
-    def icon(self) -> str:
-        return CATEGORY_ICONS.get(self.key, CATEGORY_ICONS[""])
+    key: str
+    label: str
 
 
 # Order in which the pills appear in the UI
 FILTER_CATEGORIES = (
     FilterCategory("", "All"),
-    FilterCategory("doc", "Docs"),
+    FilterCategory("doc", "Documents"),
     FilterCategory("sheet", "Sheets"),
     FilterCategory("slide", "Slides"),
     FilterCategory("image", "Images"),
@@ -100,7 +85,6 @@ class FileDetails:
 
     name: str
     folder: str
-    icon: str
     type_name: str      # e.g. "PDF Document", "MP3 Audio"
     size_text: str      # e.g. "1.4 MB" ("" if the file is missing)
     modified_text: str  # e.g. "16 Oct 2026, 21:24" ("" if the file is missing)
@@ -125,6 +109,15 @@ def format_modified_time(epoch_seconds: float) -> str:
     return time.strftime("%d %b %Y, %H:%M", time.localtime(epoch_seconds))
 
 
+def short_folder(folder: str) -> str:
+    """Shortens a folder inside the home folder, e.g. "/home/me/Music/Live" to "Music/Live"."""
+    try:
+        relative = Path(folder).relative_to(Path.home())
+    except ValueError:
+        return folder
+    return str(relative) if relative.parts else "Home folder"
+
+
 def describe_file(file_path: str) -> FileDetails:
     """Collects display details for a search result (one cheap `os.stat` call)."""
     path = Path(file_path)
@@ -147,7 +140,6 @@ def describe_file(file_path: str) -> FileDetails:
     return FileDetails(
         name=path.name,
         folder=str(path.parent),
-        icon=CATEGORY_ICONS[category_key],
         type_name=type_name,
         size_text=size_text,
         modified_text=modified_text,
@@ -155,7 +147,18 @@ def describe_file(file_path: str) -> FileDetails:
     )
 
 
-HIGHLIGHT_STYLE = "background-color:#fff3b0; color:#1f2d3d; font-weight:600;"
+# Dark text on yellow, like a marker pen; readable in both the light and the dark theme
+HIGHLIGHT_STYLE = "background-color:#FFE37D; color:#151A22; font-weight:600;"
+
+
+def matched_words_pattern(matched_words: Iterable[str]) -> Optional[Pattern[str]]:
+    """Returns a pattern finding words that start with a matched word, or None without words."""
+    # Longest words first so "network" wins over "net" when both matched
+    unique_words = {word.strip().lower() for word in matched_words if word and word.strip()}
+    if not unique_words:
+        return None
+    alternatives = "|".join(re.escape(word) for word in sorted(unique_words, key=len, reverse=True))
+    return re.compile(rf"(?<![0-9A-Za-z])(?:{alternatives})[0-9A-Za-z]*", re.IGNORECASE)
 
 
 def highlight_snippet_html(snippet: str, matched_words: Iterable[str]) -> str:
@@ -163,16 +166,9 @@ def highlight_snippet_html(snippet: str, matched_words: Iterable[str]) -> str:
     if not snippet:
         return ""
 
-    # Longest words first so "network" wins over "net" when both matched
-    unique_words = {word.strip().lower() for word in matched_words if word and word.strip()}
-    if not unique_words:
+    word_pattern = matched_words_pattern(matched_words)
+    if word_pattern is None:
         return html.escape(snippet)
-
-    alternatives = "|".join(re.escape(word) for word in sorted(unique_words, key=len, reverse=True))
-    word_pattern = re.compile(
-        rf"(?<![0-9A-Za-z])(?:{alternatives})[0-9A-Za-z]*",
-        re.IGNORECASE,
-    )
 
     html_pieces = []
     last_end = 0
@@ -205,13 +201,55 @@ def find_playback_start(snippet: str, matched_words: Sequence[str]) -> Optional[
     return start
 
 
-# Matches the progress messages emitted by `processor.process_all_batches()`:
+def format_clock(seconds: int) -> str:
+    """Formats a position in a recording, e.g. "12:41" or "1:02:18"."""
+    hours, rest = divmod(seconds, 3600)
+    clock = f"{rest // 60:02d}:{rest % 60:02d}"
+    return f"{hours}:{clock}" if hours else clock
+
+
+# Where a snippet comes from, e.g. "[Page 3]"; shown as a label instead of inside the text
+_PLACE_PATTERN = re.compile(r"^\W*\[(Page \d+|Slide \d+|Chapter \d+|Sheet: [^\]]+)\]\s*")
+# Technical notes the extractors add to the text, e.g. "[Audio WAV 11025Hz 1ch [00:24]]"
+_FILE_NOTE_PATTERN = re.compile(r"\[(?:OCR|(?:Audio|Video|Image) [^\[\]]*(?:\[[\d:]+\])?)\]\s*")
+
+
+def has_places(category_key: str) -> bool:
+    """True for files read in pages, slides or sheets; elsewhere "[Page 3]" is ordinary text."""
+    return category_key in ("doc", "sheet", "slide")
+
+
+def split_place(text: str) -> Tuple[str, str]:
+    """Splits "[Page 3] some words" into ("Page 3", "some words")."""
+    match = _PLACE_PATTERN.match(text)
+    if not match:
+        return "", text
+    return match.group(1), text[match.end():]
+
+
+def clean_snippet(text: str, has_timestamps: bool = False) -> str:
+    """Removes technical notes, and the timestamps in transcripts and subtitles."""
+    text = _FILE_NOTE_PATTERN.sub("", text)
+    if has_timestamps:
+        text = _SNIPPET_TIMESTAMP_PATTERN.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    # Invisible break points let very long "words", like links, wrap inside the window.
+    return re.sub(r"(\S{30})(?=\S)", "\\1\u200b", text)
+
+
+# Matches the counted progress messages emitted by `processor.process_all_batches()`:
 #   "Indexing contents: 64/250 files (12 unchanged skipped)..."
 #   "Reading text in images: 8/40 images..."
-#   "Transcribing audio: 3/12 files..."
+#   "Transcribing audio: 3/12 files (lecture.mp4 40%)..."
 _INDEXING_PROGRESS_PATTERN = re.compile(
-    r"^(?:Indexing contents|Reading text in images|Transcribing audio): (\d+)/(\d+) (?:files|images)"
+    r"^(Indexing contents|Reading text in images|Transcribing audio): (\d+)/(\d+) (?:files|images)"
 )
+
+_PROGRESS_LABELS = {
+    "Indexing contents": "Reading new files",
+    "Reading text in images": "Reading text in images",
+    "Transcribing audio": "Listening to recordings",
+}
 
 
 def parse_indexing_progress(message: str) -> Optional[Tuple[int, int]]:
@@ -222,8 +260,16 @@ def parse_indexing_progress(message: str) -> Optional[Tuple[int, int]]:
     match = _INDEXING_PROGRESS_PATTERN.match(message.strip())
     if not match:
         return None
-    files_done, files_total = int(match.group(1)), int(match.group(2))
+    files_done, files_total = int(match.group(2)), int(match.group(3))
     if files_total <= 0:
         return None
     return min(files_done, files_total), files_total
 
+
+def describe_progress(message: str) -> str:
+    """Rewords a progress message for the status bar, e.g. "Reading new files, 64 of 250"."""
+    progress = parse_indexing_progress(message)
+    if progress is None:
+        return message.rstrip(".")
+    label = _PROGRESS_LABELS[_INDEXING_PROGRESS_PATTERN.match(message.strip()).group(1)]
+    return f"{label}, {progress[0]:,} of {progress[1]:,}"

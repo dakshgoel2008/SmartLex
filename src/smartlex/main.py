@@ -2,6 +2,7 @@ import json
 import os
 import sys
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 from smartlex.core.config import load_config
@@ -14,10 +15,14 @@ logger = setup_logger("main")
 
 
 def main():
+    # Sizes are in pixels, so high-resolution screens need Qt to scale them.
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
+    app.setApplicationName("SmartLex")
     cfg = load_config()
 
-    logger.info("Starting SmartLex Search Engine (Phase 2 Zero-Wait Core)")
+    logger.info("Starting SmartLex")
 
     index_file = cfg.get("INDEX_FILE", cfg["OUTPUT_FILE"])
     legacy_file = cfg["OUTPUT_FILE"]

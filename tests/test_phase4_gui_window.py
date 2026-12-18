@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
-    from PyQt5.QtWidgets import QApplication, QLabel
+    from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
 
     PYQT5_AVAILABLE = True
 except ImportError:
@@ -53,6 +53,11 @@ class TestPhase4SearchWindow(unittest.TestCase):
             "smartlex.gui.main_window.get_available_drives", return_value=[str(self.root)]
         )
         self.drives_patch.start()
+        # Keep the recent searches of these tests out of the real home folder
+        self.recent_patch = mock.patch(
+            "smartlex.gui.recent_searches.get_app_data_dir", return_value=self.root
+        )
+        self.recent_patch.start()
 
         self.window = MyWidget([], self.engine, start_sync_immediately=False)
         self.window.show()
@@ -66,12 +71,12 @@ class TestPhase4SearchWindow(unittest.TestCase):
                 break
             QTest.qWait(20)
         self.drives_patch.stop()
+        self.recent_patch.stop()
         self.temp_dir.cleanup()
 
     def _search(self, text):
         self.window.search_input.setText(text)
-        self.window.search_timer.stop()  # run synchronously instead of after the debounce
-        self.window.perform_search()
+        self.window.perform_search()  # run now instead of after the typing delay
         self.app.processEvents()
 
     def _result_paths(self):
@@ -84,21 +89,23 @@ class TestPhase4SearchWindow(unittest.TestCase):
         self.app.processEvents()
 
 
+    def _labels(self, widget):
+        return {label.objectName(): label for label in widget.findChildren(QLabel)}
+
     def test_results_are_rendered_as_cards_with_highlighted_snippets(self):
         self._search("forecast")
 
         self.assertEqual(self._result_paths(), [str(self.notes_path)])
-        self.assertEqual(self.window.results_label.text(), "Results: 1")
+        self.assertEqual(self.window.results_label.text(), "1 file matches")
 
         result_list = self.window.result_list
         card = result_list.itemWidget(result_list.item(0))
         self.assertEqual(card.objectName(), "ResultCard")
 
-        labels = {label.objectName(): label for label in card.findChildren(QLabel)}
+        labels = self._labels(card)
         self.assertEqual(labels["CardTitle"].text(), "revenue_notes.md")
-        self.assertEqual(labels["CardPath"].text(), str(self.root))
+        self.assertIn(str(self.root), labels["CardPath"].text())
         self.assertIn("forecast</span>", labels["CardSnippet"].text())
-        self.assertTrue(labels["CardMeta"].text().startswith("MD Document"))
 
         # The card fills the list width and is tall enough for its wrapped content
         self.assertGreaterEqual(card.width(), result_list.viewport().width() - 20)
@@ -113,37 +120,132 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
         # Pill only, empty search box: lists every file of that category
         self.window.search_input.clear()
-        self.window.search_timer.stop()
         self._click_pill("doc")
         self.assertEqual(self._result_paths(), [str(self.notes_path)])
 
-        # No images indexed: a single, non-openable message row
-        self._click_pill("image")
-        self.assertEqual(self._result_paths(), [None])
-        self.assertEqual(self.window.results_label.text(), "Results: 0")
-
-        # "All" with an empty box clears the list; Escape/Clear resets the pill
+        # "All" with an empty box goes home; clearing resets the pill
         self._click_pill("")
-        self.assertEqual(self.window.result_list.count(), 0)
+        self.assertIs(self.window.body.currentWidget(), self.window.home_page)
         self._click_pill("video")
         self.window.clear_search()
         self.assertEqual(self.window.filter_bar.current_category(), "")
 
-    def test_progress_bar_follows_indexing_messages(self):
-        progress_bar = self.window.index_progress
-        self.assertFalse(progress_bar.isVisible())
+    def test_empty_results_offer_to_drop_the_filter(self):
+        self._click_pill("image")
+        self.assertIs(self.window.body.currentWidget(), self.window.empty_page)
+        self.assertTrue(self.window.search_all_button.isHidden())
 
-        progress_bar.setVisible(True)
-        self.window._on_indexing_progress("Indexing contents: 32/128 files (0 unchanged skipped)...")
-        self.assertEqual((progress_bar.maximum(), progress_bar.value()), (128, 32))
-        self.assertEqual(self.window.status_label.text().split(" (")[0], "Indexing contents: 32/128 files")
+        self._search("forecast")
+        self.assertIn("forecast", self.window.empty_title.text())
+        self.window.search_all_button.click()
+        self.assertEqual(self._result_paths(), [str(self.notes_path)])
 
-        self.window._on_indexing_progress("Saving compressed binary index to disk...")
-        self.assertEqual(progress_bar.maximum(), 0)  # busy animation
+    def test_typing_keeps_focus_while_the_page_changes(self):
+        self.window.activateWindow()
+        self.window.search_input.setFocus()
+        QTest.keyClicks(self.window.search_input, "forecast")
+        QTest.qWait(300)
+        self.assertIs(self.window.body.currentWidget(), self.window.results_page)
+        self.assertTrue(self.window.search_input.hasFocus())
+
+        QTest.keyClick(self.window, Qt.Key_Escape)
+        self.assertIs(self.window.body.currentWidget(), self.window.home_page)
+        self.assertEqual(self.window.search_input.text(), "")
+
+    def test_long_results_are_built_in_portions(self):
+        records = [(str(self.root / f"file{i}.txt"), 1, 1, f"hash{i}", "shared words") for i in range(50)]
+        self.engine.add_documents_batch(records)
+        self._search("shared")
+        result_list = self.window.result_list
+        self.assertEqual(self.window.results_label.text(), "50 files match, best first")
+        self.assertLess(result_list.count(), 50)
+
+        for _ in range(10):
+            result_list.verticalScrollBar().setValue(result_list.verticalScrollBar().maximum())
+            QTest.qWait(20)
+        paths = self._result_paths()
+        self.assertEqual(len(paths), 50)
+        self.assertEqual(len(set(paths)), 50)
+
+    def test_background_updates_keep_the_selected_result(self):
+        self._search("revenue")
+        self.window.result_list.setCurrentRow(1)
+        selected = self.window.result_list.selected_file_path()
+
+        with mock.patch.object(self.window.result_list, "show_results") as rebuild:
+            self.window.update_index(self.engine, [])
+        rebuild.assert_not_called()
+
+        self.engine.add_or_update_document(str(self.root / "new.txt"), "revenue revenue revenue")
+        self.window.update_index(self.engine, [])
+        self.assertEqual(self.window.result_list.count(), 3)
+        self.assertEqual(self.window.result_list.selected_file_path(), selected)
+
+    def test_preview_shows_the_selected_file(self):
+        self._search("forecast")
+        QTest.qWait(150)
+        labels = self._labels(self.window.preview)
+        self.assertEqual(labels["PreviewTitle"].text(), "revenue_notes.md")
+        self.assertIn("forecast</span>", labels["CardSnippet"].text())
+
+    def test_preview_plays_a_recording_from_the_matched_words(self):
+        from smartlex.gui.preview_panel import PreviewPanel
+
+        with mock.patch("smartlex.gui.preview_panel.find_media_player", return_value="vlc"):
+            panel = PreviewPanel()
+            played = []
+            panel.play_requested.connect(lambda path, start: played.append((path, start)))
+            panel.show_result(
+                {"path": "/talks/call.mp3", "matched_words": ["budget"]},
+                "[00:05] good morning\n[12:41] the budget was approved",
+            )
+            button = next(b for b in panel.findChildren(QPushButton) if b.text() == "Play from 12:41")
+            button.click()
+        self.assertEqual(played, [("/talks/call.mp3", 761)])
+
+    def test_recent_searches_are_kept_when_a_result_is_used(self):
+        self._search("forecast")
+        self.window.clear_search()
+        self.assertTrue(self.window.home_page._recent_column.isHidden())
+
+        self._search("forecast")
+        with mock.patch("smartlex.gui.main_window.open_file_with_default_app"):
+            self.window._open_selected()
+        self.window.clear_search()
+        self.assertFalse(self.window.home_page._recent_column.isHidden())
+
+        self.window._clear_recent()
+        self.assertTrue(self.window.home_page._recent_column.isHidden())
+
+    def test_status_bar_follows_a_sync(self):
+        status_bar = self.window.status_bar
+        self.assertEqual(status_bar.label.text(), "2 files ready to search")
+
+        status_bar.show_syncing()
+        self.assertTrue(status_bar.sync_button.isHidden())
+        self.assertEqual(status_bar.progress_bar.maximum(), 0)  # busy animation
+        status_bar.show_progress("Indexing contents: 32/128 files (0 unchanged skipped)...")
+        self.assertEqual((status_bar.progress_bar.maximum(), status_bar.progress_bar.value()), (128, 32))
+        self.assertEqual(status_bar.label.text(), "Reading new files, 32 of 128")
+
+        # A message stays visible while progress continues behind it
+        status_bar.show_message("Path copied")
+        status_bar.show_progress("Indexing contents: 64/128 files (0 unchanged skipped)...")
+        self.assertEqual(status_bar.label.text(), "Path copied")
 
         self.window._on_indexing_thread_stopped()
-        self.assertFalse(progress_bar.isVisible())
-        self.assertTrue(self.window.sync_button.isEnabled())
+        self.assertFalse(status_bar.sync_button.isHidden())
+
+    def test_light_and_dark_restyle_the_window(self):
+        from smartlex.gui.theme import DARK, LIGHT, apply_theme, current_theme
+
+        self.addCleanup(apply_theme, "light")
+        self._search("forecast")
+        self.window._on_appearance_changed("dark")
+        self.assertIs(current_theme(), DARK)
+        self.assertEqual(self._result_paths(), [str(self.notes_path)])
+        self.window._on_appearance_changed("light")
+        self.assertIs(current_theme(), LIGHT)
 
     def test_enter_opens_selected_result_exactly_once(self):
         self._search("forecast")
@@ -173,19 +275,24 @@ class TestPhase4SearchWindow(unittest.TestCase):
                 "matched_words": ["tom"],
             }
         )
-        labels = {label.objectName(): label for label in card.findChildren(QLabel)}
+        labels = self._labels(card)
         self.assertEqual(labels["CardTitle"].text(), "<b>bold_file.txt")
         self.assertEqual(labels["CardTitle"].textFormat(), Qt.PlainText)
         self.assertIn("&lt;script&gt;", labels["CardSnippet"].text())
-        self.assertIn("File no longer exists", labels["CardMeta"].text())
+        self.assertIn("File no longer exists", labels["CardDate"].text())
 
     def _patch_speech_settings(self, enabled=False, model="small", installed=True):
         """Replaces the saved settings with a dict; returns the dict the window writes to."""
-        settings = {"ASR_ENABLED": enabled, "ASR_MODEL": model}
+        settings = {"ASR_ENABLED": enabled, "ASR_MODEL": model, "ASR_LANGUAGE": "", "APPEARANCE": "light"}
+        # The page was built from the real settings, which may differ.
+        self.settings_page = self.window.settings_page
+        self.settings_page.speech_toggle.setChecked(enabled)
+        self.settings_page._select_quality(model)
         for patcher in (
             mock.patch("smartlex.gui.main_window.load_config", return_value=settings),
-            mock.patch("smartlex.gui.main_window.save_user_setting", side_effect=settings.__setitem__),
-            mock.patch("smartlex.gui.main_window.is_asr_installed", return_value=installed),
+            mock.patch("smartlex.gui.settings_page.load_config", return_value=settings),
+            mock.patch("smartlex.gui.settings_page.save_user_setting", side_effect=settings.__setitem__),
+            mock.patch("smartlex.gui.settings_page.is_asr_installed", return_value=installed),
             mock.patch.object(self.window, "trigger_incremental_sync"),
         ):
             patcher.start()
@@ -240,13 +347,13 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
         settings = self._patch_speech_settings()
         with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.No):
-            self.window.speech_action.trigger()
+            self.settings_page.speech_toggle.click()
         self.assertFalse(settings["ASR_ENABLED"])
-        self.assertFalse(self.window.speech_action.isChecked())
+        self.assertFalse(self.settings_page.speech_toggle.isChecked())
         self.window.trigger_incremental_sync.assert_not_called()
 
         with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
-            self.window.speech_action.trigger()
+            self.settings_page.speech_toggle.click()
         self.assertTrue(settings["ASR_ENABLED"])
         self.window.trigger_incremental_sync.assert_called_once()
 
@@ -255,25 +362,49 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
         settings = self._patch_speech_settings(installed=False)
         with mock.patch.object(QMessageBox, "information") as information:
-            self.window.speech_action.trigger()
+            self.settings_page.speech_toggle.click()
         self.assertIn("smartlex-search[audio]", information.call_args[0][2])
         self.assertFalse(settings["ASR_ENABLED"])
-        self.assertFalse(self.window.speech_action.isChecked())
+        self.assertFalse(self.settings_page.speech_toggle.isChecked())
 
     def test_declining_a_quality_change_keeps_the_current_model(self):
         from PyQt5.QtWidgets import QMessageBox
 
         settings = self._patch_speech_settings(enabled=True)
-        self.window.quality_actions["small"].setChecked(True)
         with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.No):
-            self.window.quality_actions["base"].trigger()
+            self.settings_page.quality_buttons["base"].click()
         self.assertEqual(settings["ASR_MODEL"], "small")
-        self.assertTrue(self.window.quality_actions["small"].isChecked())
+        self.assertTrue(self.settings_page.quality_buttons["small"].isChecked())
 
         with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
-            self.window.quality_actions["base"].trigger()
+            self.settings_page.quality_buttons["base"].click()
         self.assertEqual(settings["ASR_MODEL"], "base")
         self.window.trigger_incremental_sync.assert_called_once()
+
+    def test_choosing_a_language_syncs_only_when_speech_is_on(self):
+        settings = self._patch_speech_settings(enabled=False)
+        self.settings_page.language_control.buttons["hi"].click()
+        self.assertEqual(settings["ASR_LANGUAGE"], "hi")
+        self.window.trigger_incremental_sync.assert_not_called()
+
+        settings["ASR_ENABLED"] = True
+        self.settings_page.language_control.buttons["hi"].click()
+        self.window.trigger_incremental_sync.assert_not_called()
+        self.settings_page.language_control.buttons["en"].click()
+        self.assertEqual(settings["ASR_LANGUAGE"], "en")
+        self.window.trigger_incremental_sync.assert_called_once()
+
+    def test_changing_speech_settings_restarts_a_running_sync(self):
+        settings = self._patch_speech_settings(enabled=True)
+        thread = self._fake_indexing_thread()
+        self.settings_page.language_control.buttons["hi"].click()
+        self.assertEqual(settings["ASR_LANGUAGE"], "hi")
+        thread.cancel.assert_called_once()
+        self.window.trigger_incremental_sync.assert_not_called()
+
+        self.window._on_indexing_thread_stopped()
+        self.window.trigger_incremental_sync.assert_called_once()
+        self.window.indexing_thread = None
 
 
 if __name__ == "__main__":

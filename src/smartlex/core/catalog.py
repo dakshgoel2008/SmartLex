@@ -338,7 +338,7 @@ class CatalogDB:
         if not text:
             return ""
 
-        clean_text = re.sub(r"\s+", " ", text).strip()
+        clean_text = " ".join(text.split())
         if not clean_text:
             return ""
 
@@ -379,6 +379,12 @@ class CatalogDB:
             if 0 <= space_idx < best_idx:
                 start = space_idx + 1
                 end = min(len(clean_text), start + max_length)
+
+        if end < len(clean_text):
+            # Do not cut the last word in half
+            space_idx = clean_text.rfind(" ", best_idx + 1, end)
+            if space_idx > best_idx:
+                end = space_idx
 
         snippet = clean_text[start:end].strip()
         prefix = "..." if start > 0 else ""
