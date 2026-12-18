@@ -176,6 +176,52 @@ class TestPhase2ZeroWaitAndWatcher(unittest.TestCase):
             self.assertEqual(search("artemis lunar", engine), [])
             self.assertEqual(len(engine), 0)
 
+    def test_moves_into_and_out_of_supported_names_do_not_deadlock(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            watcher = RealTimeFileWatcher(
+                engine=None, watch_roots=[tmpdir], supported_extensions=[".txt"]
+            )
+            notes = os.path.join(tmpdir, "notes.txt")
+            # Editors save by renaming a hidden temp file over the real one.
+            moves = [
+                (os.path.join(tmpdir, ".notes.txt.swp"), notes),
+                (notes, os.path.join(tmpdir, "notes.txt.bak")),
+            ]
+            for old_path, new_path in moves:
+                thread = threading.Thread(
+                    target=watcher.notify_moved, args=(old_path, new_path), daemon=True
+                )
+                thread.start()
+                thread.join(2.0)
+                self.assertFalse(thread.is_alive(), f"notify_moved hung on {old_path}")
+
+            self.assertEqual(watcher._pending_deletes, {notes})
+            self.assertEqual(watcher._pending_upserts, {})
+
+    def test_request_stop_returns_at_once_and_threads_finish(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = SmartLexEngine(
+                index_file=os.path.join(tmpdir, "index.slex"),
+                catalog_file=os.path.join(tmpdir, "catalog.db"),
+            )
+            watcher = RealTimeFileWatcher(
+                engine=engine, watch_roots=[tmpdir], supported_extensions=[".txt"]
+            )
+            watcher.start()
+            self.assertTrue(watcher.is_running())
+
+            started = time.monotonic()
+            watcher.request_stop()
+            self.assertLess(time.monotonic() - started, 0.05)
+
+            deadline = time.monotonic() + 5.0
+            while watcher.is_running() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(watcher.is_running())
+            # The worker stopped the OS watchdog on its way out.
+            self.assertIsNone(watcher._observer)
+            watcher.stop()
+
     def test_concurrent_multithreaded_search_and_indexing(self):
         """
         Stress-tests C++20 `std::shared_mutex` reader-writer lock by running

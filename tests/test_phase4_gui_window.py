@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -59,6 +60,11 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
     def tearDown(self):
         self.window.close()
+        # Closing no longer blocks, so let the watcher threads finish before deleting their folder.
+        for _ in range(250):
+            if not self.window._background_work_running():
+                break
+            QTest.qWait(20)
         self.drives_patch.stop()
         self.temp_dir.cleanup()
 
@@ -172,6 +178,102 @@ class TestPhase4SearchWindow(unittest.TestCase):
         self.assertEqual(labels["CardTitle"].textFormat(), Qt.PlainText)
         self.assertIn("&lt;script&gt;", labels["CardSnippet"].text())
         self.assertIn("File no longer exists", labels["CardMeta"].text())
+
+    def _patch_speech_settings(self, enabled=False, model="small", installed=True):
+        """Replaces the saved settings with a dict; returns the dict the window writes to."""
+        settings = {"ASR_ENABLED": enabled, "ASR_MODEL": model}
+        for patcher in (
+            mock.patch("smartlex.gui.main_window.load_config", return_value=settings),
+            mock.patch("smartlex.gui.main_window.save_user_setting", side_effect=settings.__setitem__),
+            mock.patch("smartlex.gui.main_window.is_asr_installed", return_value=installed),
+            mock.patch.object(self.window, "trigger_incremental_sync"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return settings
+
+    def _fake_indexing_thread(self):
+        thread = mock.Mock()
+        thread.isRunning.return_value = True
+        self.window.indexing_thread = thread
+        return thread
+
+    def test_closing_hides_at_once_and_finishes_when_work_stops(self):
+        thread = self._fake_indexing_thread()
+        started = time.monotonic()
+        self.window.close()
+
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(self.window.isVisible())
+        thread.cancel.assert_called_once()
+        self.assertTrue(self.window.file_watcher._stop_event.is_set())
+
+        thread.isRunning.return_value = False
+        with mock.patch.object(self.window, "close", wraps=self.window.close) as close:
+            QTest.qWait(500)
+        close.assert_called()
+        self.window.indexing_thread = None
+
+    def test_closing_exits_directly_if_work_cannot_stop_in_time(self):
+        self._fake_indexing_thread()
+        with (
+            mock.patch("smartlex.gui.main_window.SHUTDOWN_WAIT_SECONDS", 0.2),
+            mock.patch("smartlex.gui.main_window.os._exit") as force_exit,
+        ):
+            self.window.close()
+            force_exit.assert_not_called()
+            QTest.qWait(600)
+        force_exit.assert_called_once_with(0)
+        self.window.indexing_thread = None
+
+    def test_no_new_background_work_starts_while_closing(self):
+        self._fake_indexing_thread()
+        self.window.close()
+        self.window.indexing_thread.isRunning.return_value = False
+        with mock.patch("smartlex.gui.main_window.IndexingThread") as new_thread:
+            self.window.trigger_incremental_sync()
+        new_thread.assert_not_called()
+        self.window.indexing_thread = None
+
+    def test_turning_speech_on_needs_the_user_to_accept_the_download(self):
+        from PyQt5.QtWidgets import QMessageBox
+
+        settings = self._patch_speech_settings()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            self.window.speech_action.trigger()
+        self.assertFalse(settings["ASR_ENABLED"])
+        self.assertFalse(self.window.speech_action.isChecked())
+        self.window.trigger_incremental_sync.assert_not_called()
+
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.window.speech_action.trigger()
+        self.assertTrue(settings["ASR_ENABLED"])
+        self.window.trigger_incremental_sync.assert_called_once()
+
+    def test_turning_speech_on_explains_a_missing_package(self):
+        from PyQt5.QtWidgets import QMessageBox
+
+        settings = self._patch_speech_settings(installed=False)
+        with mock.patch.object(QMessageBox, "information") as information:
+            self.window.speech_action.trigger()
+        self.assertIn("smartlex-search[audio]", information.call_args[0][2])
+        self.assertFalse(settings["ASR_ENABLED"])
+        self.assertFalse(self.window.speech_action.isChecked())
+
+    def test_declining_a_quality_change_keeps_the_current_model(self):
+        from PyQt5.QtWidgets import QMessageBox
+
+        settings = self._patch_speech_settings(enabled=True)
+        self.window.quality_actions["small"].setChecked(True)
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            self.window.quality_actions["base"].trigger()
+        self.assertEqual(settings["ASR_MODEL"], "small")
+        self.assertTrue(self.window.quality_actions["small"].isChecked())
+
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.window.quality_actions["base"].trigger()
+        self.assertEqual(settings["ASR_MODEL"], "base")
+        self.window.trigger_incremental_sync.assert_called_once()
 
 
 if __name__ == "__main__":

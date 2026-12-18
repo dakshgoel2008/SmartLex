@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -146,6 +147,47 @@ class TestPhase1SmartLexEngine(unittest.TestCase):
             loaded.remove_documents(["/a.pdf"])
             self.assertEqual(len(loaded), 1)
             self.assertEqual(search("beta", loaded), ["/b.pdf"])
+
+    def test_save_replaces_the_index_in_one_step(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            idx_path = os.path.join(tmpdir, "index.slex")
+            temp_path = idx_path + ".tmp"
+            engine = SmartLexEngine(index_file=idx_path, catalog_file=os.path.join(tmpdir, "c.db"))
+            engine.add_or_update_document("/a.pdf", "alpha beta", save_to_catalog=False)
+
+            # A temporary file left by an interrupted save is overwritten and not left behind.
+            Path(temp_path).write_bytes(b"half written")
+            self.assertTrue(engine.save())
+            self.assertFalse(os.path.exists(temp_path))
+
+            # If the new file cannot be written, the previous index stays usable.
+            engine.add_or_update_document("/b.pdf", "beta gamma", save_to_catalog=False)
+            os.mkdir(temp_path)
+            self.assertFalse(engine.save())
+            reloaded = SmartLexEngine(index_file=idx_path, catalog_file=os.path.join(tmpdir, "c.db"))
+            self.assertTrue(reloaded.native_index.load_binary(idx_path))
+            self.assertEqual(search("beta", reloaded), ["/a.pdf"])
+
+    def test_concurrent_saves_do_not_corrupt_the_index(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            idx_path = os.path.join(tmpdir, "index.slex")
+            engine = SmartLexEngine(index_file=idx_path, catalog_file=os.path.join(tmpdir, "c.db"))
+            for i in range(300):
+                engine.add_or_update_document(f"/doc{i}.txt", f"word{i} shared", save_to_catalog=False)
+
+            results = []
+            threads = [
+                threading.Thread(target=lambda: results.append(engine.save())) for _ in range(8)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(results, [True] * 8)
+            reloaded = SmartLexEngine(index_file=idx_path, catalog_file=os.path.join(tmpdir, "c.db"))
+            self.assertTrue(reloaded.native_index.load_binary(idx_path))
+            self.assertEqual(len(reloaded), 300)
 
     def test_incremental_sync_and_snippets(self):
         """

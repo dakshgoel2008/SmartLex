@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <fstream>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -87,7 +88,8 @@ public:
     std::vector<std::string> get_document_keywords(const std::string& path,
                                                    size_t max_keywords = 150) const;
 
-    // Writes the index to a .slex file, tombstones included.
+    // Writes the index to a .slex file, tombstones included. The file is replaced
+    // in one step, so an interrupted save leaves the previous file intact.
     bool save_binary(const std::string& file_path) const;
 
     // Reads a .slex file; returns false (leaving the index unchanged) if it is invalid.
@@ -108,6 +110,9 @@ public:
 private:
     bool remove_document_unlocked(const std::string& path);
 
+    // Writes the .slex format to `out`; the caller holds `mutex_`.
+    bool write_binary(std::ofstream& out) const;
+
     // Appends a single Posting into a CompressedPostingList
     static void append_posting(CompressedPostingList& list, const Posting& posting);
 
@@ -122,6 +127,8 @@ private:
         const std::vector<std::string>& phrase) const;
 
     mutable std::shared_mutex mutex_;
+    // Saves share one temporary file, so they must not overlap.
+    mutable std::mutex save_mutex_;
     std::vector<DocumentMeta> documents_;
     std::unordered_map<std::string, uint32_t> path_to_doc_id_;
 

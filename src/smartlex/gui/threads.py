@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -88,8 +89,11 @@ class IndexingThread(QThread):
             autocomplete_path = Path(self.cfg["AUTOCOMPLETE_FILE"])
             autocomplete_path.parent.mkdir(parents=True, exist_ok=True)
 
-            with open(autocomplete_path, "w", encoding="utf-8") as f:
+            # Replace the file in one step: the app reads it at startup and a half-written one would crash it.
+            temp_path = autocomplete_path.with_name(autocomplete_path.name + ".tmp")
+            with open(temp_path, "w", encoding="utf-8") as f:
                 json.dump(words, f, indent=2)
+            os.replace(temp_path, autocomplete_path)
 
             self._emit_progress(
                 f"Ready — {len(engine)} files indexed & live watcher active"

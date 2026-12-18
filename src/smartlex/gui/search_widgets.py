@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 from smartlex.gui.result_formatting import (
     FILTER_CATEGORIES,
     describe_file,
+    find_playback_start,
     highlight_snippet_html,
 )
 
@@ -138,6 +139,9 @@ class ResultCard(QFrame):
         )
 
 
+PLAYBACK_START_ROLE = Qt.UserRole + 1
+
+
 class ResultListWidget(QListWidget):
     """List of ResultCards whose row heights follow the list width."""
 
@@ -153,6 +157,10 @@ class ResultListWidget(QListWidget):
         """Appends a ResultCard row and stores its file path on the item."""
         item = QListWidgetItem(self)
         item.setData(Qt.UserRole, result["path"])
+        item.setData(
+            PLAYBACK_START_ROLE,
+            find_playback_start(result.get("snippet", ""), result.get("matched_words", [])),
+        )
         card = ResultCard(result, self.viewport())
         self.setItemWidget(item, card)
         self._update_item_height(item)

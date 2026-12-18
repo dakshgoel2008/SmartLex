@@ -12,7 +12,9 @@ from smartlex.core.media_extractors import (
     find_and_parse_sidecar_subtitles,
     get_asr_engine_id,
     get_ocr_engine_id,
+    prepare_asr_model,
     read_image_metadata,
+    retry_failed_asr_model,
     run_audio_asr,
     run_image_ocr,
 )
@@ -179,6 +181,7 @@ def _transcribe_media_record(
     path: str,
     asr_engine: str,
     should_cancel: Optional[Callable[[], bool]],
+    on_progress: Optional[Callable[[float], None]] = None,
 ) -> Optional[Record]:
     """Builds the full record (tags, subtitles and transcript) for one audio or video file.
     Returns None if the file is gone or the transcription did not finish.
@@ -200,7 +203,7 @@ def _transcribe_media_record(
 
     transcript = engine.catalog.get_transcript(content_hash, asr_engine) if content_hash else None
     if transcript is None:
-        transcript = run_audio_asr(path, should_cancel)
+        transcript = run_audio_asr(path, should_cancel, on_progress)
         if transcript is None or get_asr_engine_id() != asr_engine:
             return None
         if content_hash:
@@ -220,6 +223,7 @@ def run_asr_pass(
     """Transcribes every audio and video file in `paths` not yet read by the current engine.
     Returns the count.
     """
+    retry_failed_asr_model()
     asr_engine = get_asr_engine_id()
     if not asr_engine:
         return 0
@@ -241,13 +245,26 @@ def run_asr_pass(
 
     logger.info(f"Transcribing {len(pending)} audio/video file(s) with {asr_engine}.")
     if progress_callback:
+        progress_callback("Preparing the speech model (downloaded once on first use)...")
+    if not prepare_asr_model(should_cancel):
+        return 0
+    if progress_callback:
         progress_callback(f"Transcribing audio: 0/{len(pending)} files...")
     processed = 0
+
+    def report_file_progress(fraction: float) -> None:
+        if progress_callback:
+            name = os.path.basename(path)
+            progress_callback(
+                f"Transcribing audio: {processed}/{len(pending)} files ({name} {fraction:.0%})..."
+            )
 
     for path in pending:
         if cancelled():
             break
-        record = _transcribe_media_record(engine, path, asr_engine, should_cancel)
+        record = _transcribe_media_record(
+            engine, path, asr_engine, should_cancel, report_file_progress
+        )
         if get_asr_engine_id() != asr_engine:
             logger.warning("Speech engine changed during indexing; remaining files are left for the next sync.")
             break

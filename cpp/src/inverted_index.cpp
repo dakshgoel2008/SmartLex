@@ -839,12 +839,36 @@ std::vector<std::string> InvertedIndex::get_all_paths() const {
 }
 
 bool InvertedIndex::save_binary(const std::string& file_path) const {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    std::ofstream out(utf8_to_path(file_path), std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return false;
+    std::lock_guard<std::mutex> save_lock(save_mutex_);
+
+    // Write a temporary file first and rename it over the index once complete.
+    const std::filesystem::path target = utf8_to_path(file_path);
+    std::filesystem::path temp = target;
+    temp += ".tmp";
+
+    bool written = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (out) {
+            written = write_binary(out);
+            out.close();
+            written = written && !out.fail();
+        }
     }
 
+    std::error_code ec;
+    if (written) {
+        std::filesystem::rename(temp, target, ec);
+    }
+    if (!written || ec) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool InvertedIndex::write_binary(std::ofstream& out) const {
     // 1. Write Magic Header & Format Version
     out.write(kMagicHeader, 4);
     out.write(reinterpret_cast<const char*>(&kFormatVersion), sizeof(kFormatVersion));

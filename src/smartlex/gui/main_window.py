@@ -1,9 +1,11 @@
+import os
 import time
 from pathlib import Path
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon, QKeySequence
 from PyQt5.QtWidgets import (
+    QActionGroup,
     QApplication,
     QHBoxLayout,
     QLabel,
@@ -17,20 +19,34 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from smartlex.core.config import load_config
+from smartlex.core.config import SPEECH_QUALITIES, load_config, save_user_setting
 from smartlex.core.index_manager import generate_autocomplete
 from smartlex.core.logger import setup_logger
+from smartlex.core.media_extractors import asr_model_failed, format_timestamp, is_asr_installed
 from smartlex.core.native_engine import SmartLexEngine
 from smartlex.core.scanner import get_available_drives
 from smartlex.core.search_engine import search, search_with_snippets
 from smartlex.core.watcher import RealTimeFileWatcher
-from smartlex.gui.file_actions import open_file_with_default_app, reveal_in_file_manager
-from smartlex.gui.result_formatting import build_search_query, parse_indexing_progress
-from smartlex.gui.search_widgets import FilterPillBar, ResultListWidget
+from smartlex.gui.file_actions import (
+    find_media_player,
+    open_file_with_default_app,
+    play_from_time,
+    reveal_in_file_manager,
+)
+from smartlex.gui.result_formatting import (
+    build_search_query,
+    get_file_category,
+    parse_indexing_progress,
+)
+from smartlex.gui.search_widgets import PLAYBACK_START_ROLE, FilterPillBar, ResultListWidget
 from smartlex.gui.threads import IndexingThread
 from smartlex.gui.widgets import CustomCompleter
 
 logger = setup_logger(__name__)
+
+# On close, how long to wait for background work to stop before exiting anyway
+SHUTDOWN_WAIT_SECONDS = 5
+SHUTDOWN_POLL_MS = 100
 
 # Colour scheme of the status bar at the bottom of the window, per message kind
 STATUS_STYLES = {
@@ -51,6 +67,8 @@ class MyWidget(QWidget):
         self.autocomplete_words = autocomplete_words
         self.indexing_thread = None
         self.file_watcher = None
+        self._closing = False
+        self._shutdown_deadline = 0.0
 
         self.search_timer = QTimer()
         self.search_timer.setSingleShot(True)
@@ -66,6 +84,8 @@ class MyWidget(QWidget):
             QTimer.singleShot(50, self.trigger_incremental_sync)
 
     def _start_realtime_watcher(self):
+        if self._closing:
+            return
         if isinstance(self.index_data, SmartLexEngine) and self.file_watcher is None:
             cfg = load_config()
             self.file_watcher = RealTimeFileWatcher(
@@ -85,14 +105,39 @@ class MyWidget(QWidget):
                 self.perform_search()
 
     def closeEvent(self, event):
-        if self.file_watcher is not None:
-            self.file_watcher.stop()
-        if self.indexing_thread is not None and self.indexing_thread.isRunning():
-            self.indexing_thread.cancel()
-            # The thread stops at its next batch boundary; one OCR call can take a few
-            # seconds. Waiting avoids Qt aborting on a thread destroyed while running.
-            self.indexing_thread.wait(15000)
+        if not self._closing:
+            self._closing = True
+            self._shutdown_deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
+            self.search_timer.stop()
+            if self.file_watcher is not None:
+                self.file_watcher.request_stop()
+            if self.indexing_thread is not None and self.indexing_thread.isRunning():
+                self.indexing_thread.cancel()
+            if self._background_work_running():
+                # Waiting here would freeze the window, so hide it and check back shortly.
+                self.hide()
+                QTimer.singleShot(SHUTDOWN_POLL_MS, self._continue_shutdown)
+
+        if self._background_work_running():
+            event.ignore()
+            return
         super().closeEvent(event)
+
+    def _background_work_running(self):
+        indexing = self.indexing_thread is not None and self.indexing_thread.isRunning()
+        watching = self.file_watcher is not None and self.file_watcher.is_running()
+        return indexing or watching
+
+    def _continue_shutdown(self):
+        if not self._background_work_running():
+            self.close()
+        elif time.monotonic() < self._shutdown_deadline:
+            QTimer.singleShot(SHUTDOWN_POLL_MS, self._continue_shutdown)
+        else:
+            # A speech or OCR step cannot be interrupted. Exiting mid-step is safe: saved
+            # files are replaced in one step and finished work is already in the catalog.
+            logger.info("Exiting while background work finishes its current step.")
+            os._exit(0)
 
     def initUI(self):
         self.setWindowTitle("SmartLex Search Engine (C++20 Core)")
@@ -326,6 +371,14 @@ class MyWidget(QWidget):
         self.sync_button.clicked.connect(self.trigger_incremental_sync)
         search_layout.addWidget(self.sync_button)
 
+        self.audio_button = QPushButton("Audio")
+        self.audio_button.setObjectName("SyncButton")
+        self.audio_button.setMinimumHeight(50)
+        self.audio_button.setMinimumWidth(90)
+        self.audio_button.setToolTip("Search the words spoken in audio and video files")
+        self.audio_button.setMenu(self._build_speech_menu())
+        search_layout.addWidget(self.audio_button)
+
         layout.addLayout(search_layout)
 
         # Category filter pills: All / Docs / Sheets / Slides / Images / Audio / Video / Code
@@ -370,6 +423,76 @@ class MyWidget(QWidget):
 
         self._setup_shortcuts()
 
+    def _build_speech_menu(self):
+        cfg = load_config()
+        menu = QMenu(self)
+
+        self.speech_action = menu.addAction("Transcribe speech in audio and video")
+        self.speech_action.setCheckable(True)
+        self.speech_action.setChecked(cfg["ASR_ENABLED"])
+        self.speech_action.triggered.connect(self._on_speech_toggled)
+        menu.addSeparator()
+
+        group = QActionGroup(self)
+        self.quality_actions = {}
+        for label, (model, size) in SPEECH_QUALITIES.items():
+            action = group.addAction(f"{label} ({size} download)")
+            action.setCheckable(True)
+            action.setChecked(model == cfg["ASR_MODEL"])
+            action.triggered.connect(lambda _checked, chosen=model: self._on_speech_quality_chosen(chosen))
+            menu.addAction(action)
+            self.quality_actions[model] = action
+        return menu
+
+    def _confirm_speech_download(self, model):
+        """Explains the one-time download and returns True if the user accepts it."""
+        if not is_asr_installed():
+            QMessageBox.information(
+                self,
+                "Audio Support Not Installed",
+                "Transcribing speech needs an extra package. Install it with:\n\n"
+                'pipx install --force "smartlex-search[audio]"\n\nThen restart SmartLex.',
+            )
+            return False
+        # A model set by hand in config.json has no known size.
+        size = next((size for name, size in SPEECH_QUALITIES.values() if name == model), "size varies")
+        answer = QMessageBox.question(
+            self,
+            "Transcribe Speech",
+            f"SmartLex will download a speech model ({size}) from Hugging Face once, if it is "
+            "not on this computer yet.\n\nYour audio is never uploaded. Recordings are "
+            "transcribed in the background, which uses the CPU for a while.\n\nContinue?",
+        )
+        return answer == QMessageBox.Yes
+
+    def _on_speech_toggled(self, enabled):
+        if enabled and not self._confirm_speech_download(load_config()["ASR_MODEL"]):
+            self.speech_action.setChecked(False)
+            return
+        save_user_setting("ASR_ENABLED", enabled)
+        if enabled:
+            self._apply_speech_settings()
+
+    def _on_speech_quality_chosen(self, model):
+        cfg = load_config()
+        if model == cfg["ASR_MODEL"]:
+            return
+        if cfg["ASR_ENABLED"]:
+            if not self._confirm_speech_download(model):
+                self.quality_actions[model].setChecked(False)
+                if cfg["ASR_MODEL"] in self.quality_actions:
+                    self.quality_actions[cfg["ASR_MODEL"]].setChecked(True)
+                return
+        save_user_setting("ASR_MODEL", model)
+        if cfg["ASR_ENABLED"]:
+            self._apply_speech_settings()
+
+    def _apply_speech_settings(self):
+        if self.indexing_thread and self.indexing_thread.isRunning():
+            self._set_status("Speech settings saved. Press Sync when indexing finishes.", "info")
+        else:
+            self.trigger_incremental_sync()
+
     def _setup_shortcuts(self):
         focus_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
         focus_shortcut.activated.connect(self.search_input.setFocus)
@@ -413,6 +536,8 @@ class MyWidget(QWidget):
             self._set_status("Ready", "idle")
 
     def trigger_incremental_sync(self):
+        if self._closing:
+            return
         if self.indexing_thread and self.indexing_thread.isRunning():
             return
         self.sync_button.setEnabled(False)
@@ -433,6 +558,11 @@ class MyWidget(QWidget):
         def on_sync_finished(new_engine, new_words):
             self.update_index(new_engine, new_words, quiet=False)
             self._start_realtime_watcher()
+            if asr_model_failed():
+                self._set_status(
+                    "The speech model could not be loaded. Check your connection and press Sync.",
+                    "warning",
+                )
 
         self.indexing_thread.tier_ready_signal.connect(on_tier_ready)
         self.indexing_thread.finished_signal.connect(on_sync_finished)
@@ -540,11 +670,18 @@ class MyWidget(QWidget):
         menu = QMenu(self)
         open_action = menu.addAction("Open File")
         reveal_action = menu.addAction("Show in Folder")
+        play_action = None
+        start_seconds = item.data(PLAYBACK_START_ROLE)
+        player = find_media_player()
+        if player and start_seconds is not None and get_file_category(file_path) in ("audio", "video"):
+            play_action = menu.addAction(f"Play from {format_timestamp(start_seconds).strip('[]')}")
         menu.addSeparator()
         copy_action = menu.addAction("Copy Full Path")
 
         chosen_action = menu.exec_(self.result_list.viewport().mapToGlobal(position))
-        if chosen_action is open_action:
+        if play_action is not None and chosen_action is play_action:
+            self._play_result_from(player, file_path, start_seconds)
+        elif chosen_action is open_action:
             self._open_result_path(file_path)
         elif chosen_action is reveal_action:
             self._reveal_result_path(file_path)
@@ -588,6 +725,17 @@ class MyWidget(QWidget):
                 "Error Opening File",
                 f"Could not open the file:\n{file_path}\n\nError: {str(e)}",
             )
+            self._set_status(error_msg, "error")
+
+    def _play_result_from(self, player, file_path, start_seconds):
+        if self._warn_if_missing(file_path):
+            return
+        try:
+            play_from_time(player, file_path, start_seconds)
+            self._set_status(f"Playing: {Path(file_path).name}", "success")
+        except Exception as e:
+            error_msg = f"Error starting the player: {str(e)}"
+            logger.error(f"{error_msg} - {file_path}")
             self._set_status(error_msg, "error")
 
     def _reveal_result_path(self, file_path):

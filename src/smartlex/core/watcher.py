@@ -5,9 +5,10 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from smartlex.core.logger import setup_logger
-from smartlex.core.media_extractors import get_ocr_engine_id
+from smartlex.core.media_extractors import get_asr_engine_id, get_ocr_engine_id
 from smartlex.core.native_engine import SmartLexEngine, scan_directories
-from smartlex.core.text_extraction import extract_text_from_file, is_image_file
+from smartlex.core.processor import run_asr_pass
+from smartlex.core.text_extraction import extract_text_from_file, is_image_file, is_media_file
 
 logger = setup_logger(__name__)
 
@@ -51,6 +52,9 @@ class RealTimeFileWatcher:
         self._pending_deletes: Set[str] = set()
         # (old_path, new_path)
         self._pending_moves: List[Tuple[str, str]] = []
+        self._pending_speech: Set[str] = set()
+        self._speech_thread: Optional[threading.Thread] = None
+        self._save_lock = threading.Lock()
 
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -103,15 +107,16 @@ class RealTimeFileWatcher:
     def notify_moved(self, old_path: str, new_path: str) -> None:
         old_ok = self.is_supported_file(old_path)
         new_ok = self.is_supported_file(new_path)
-        with self._lock:
-            if old_ok and new_ok:
+        # The two notify_* calls take the lock themselves, so they must run outside it.
+        if old_ok and new_ok:
+            with self._lock:
                 self._pending_upserts.pop(old_path, None)
                 self._pending_deletes.discard(old_path)
                 self._pending_moves.append((old_path, new_path))
-            elif old_ok and not new_ok:
-                self.notify_deleted(old_path)
-            elif not old_ok and new_ok:
-                self.notify_created_or_modified(new_path)
+        elif old_ok:
+            self.notify_deleted(old_path)
+        elif new_ok:
+            self.notify_created_or_modified(new_path)
 
     def flush_ready_events(self, force: bool = False) -> int:
         """
@@ -158,11 +163,44 @@ class RealTimeFileWatcher:
                 logger.error(f"[Watcher] Could not index {path}: {e}")
 
         if ops_count > 0:
-            self.engine.save()
+            with self._save_lock:
+                self.engine.save()
             if self.on_index_updated:
                 self.on_index_updated(self.engine)
 
+        self._start_speech_pass()
         return ops_count
+
+    def _start_speech_pass(self) -> None:
+        """Transcribes saved recordings on their own thread, so other changes are not held up."""
+        with self._lock:
+            if not self._pending_speech or (
+                self._speech_thread is not None and self._speech_thread.is_alive()
+            ):
+                return
+            paths = list(self._pending_speech)
+            self._pending_speech.clear()
+            # With speech-to-text off or the watcher stopping, the next sync finds these files.
+            if self._stop_event.is_set() or not get_asr_engine_id():
+                return
+            self._speech_thread = threading.Thread(
+                target=self._run_speech_pass, args=(paths,), name="SmartLexSpeech", daemon=True
+            )
+            self._speech_thread.start()
+
+    def _run_speech_pass(self, paths: List[str]) -> None:
+        try:
+            transcribed = run_asr_pass(
+                self.engine,
+                paths,
+                on_tier_ready=self.on_index_updated,
+                should_cancel=self._stop_event.is_set,
+            )
+            if transcribed:
+                with self._save_lock:
+                    self.engine.save()
+        except Exception as e:
+            logger.error(f"[Watcher] Could not transcribe saved recordings: {e}")
 
     def _index_file(self, path: str) -> bool:
         """Extracts and indexes one created or modified file. Returns False if skipped."""
@@ -174,7 +212,6 @@ class RealTimeFileWatcher:
             return False
 
         ocr_engine = get_ocr_engine_id() if is_image_file(path) else ""
-        # Transcription can take minutes, so it is left to the background speech pass.
         text = extract_text_from_file(path, include_asr=False)
         content_hash = self.engine.catalog.compute_file_hash(path)
         self.engine.add_or_update_document(
@@ -186,6 +223,9 @@ class RealTimeFileWatcher:
             save_to_catalog=True,
             ocr_engine=ocr_engine,
         )
+        if is_media_file(path):
+            with self._lock:
+                self._pending_speech.add(path)
         return True
 
     def scan_for_delta_events(self) -> int:
@@ -270,17 +310,37 @@ class RealTimeFileWatcher:
             except Exception as e:
                 logger.error(f"[Watcher] Background loop error: {e}")
             self._stop_event.wait(0.1)
+        # Stopping the observer waits for its threads, so it is done here, not by the caller.
+        self._stop_observer()
 
-    def stop(self) -> None:
+    def _stop_observer(self) -> None:
+        with self._lock:
+            observer, self._observer = self._observer, None
+        if observer is None:
+            return
+        try:
+            observer.stop()
+            observer.join(timeout=2.0)
+        except Exception as e:
+            logger.warning(f"[Watcher] Could not stop the OS watchdog: {e}")
+
+    def request_stop(self) -> None:
+        """Asks the watcher to stop and returns at once; is_running() tells when it has."""
         self._stop_event.set()
-        if self._observer is not None:
-            try:
-                self._observer.stop()
-                self._observer.join(timeout=2.0)
-            except Exception:
-                pass
-            self._observer = None
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=2.0)
+
+    def is_running(self) -> bool:
+        threads = (self._worker_thread, self._speech_thread)
+        return any(thread is not None and thread.is_alive() for thread in threads)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Stops the watcher, waiting up to `timeout` seconds for each thread."""
+        self.request_stop()
+        if self._worker_thread is not None:
+            self._worker_thread.join(timeout)
+        # The worker stops the observer on its way out; this covers a worker that is stuck.
+        self._stop_observer()
+        if self._speech_thread is not None:
+            self._speech_thread.join(timeout)
         self._worker_thread = None
+        self._speech_thread = None
 

@@ -1091,16 +1091,16 @@ def _parse_vorbis_comments(file_path: str) -> List[str]:
 
 # Speech-to-text runs as a separate background pass after OCR (see processor.run_asr_pass).
 # Larger batches are no faster on CPU and make cancel checks further apart.
-ASR_BATCH_SIZE = 2
+ASR_BATCH_SIZE = 1
+# Hindi and Urdu use many tokens per word, so 30 s chunks hit the model's token limit and lose
+# words. Shorter chunks fix that, but they are slower and do not help English.
+SHORT_CHUNK_LANGUAGES = {"hi", "ur"}
+SHORT_CHUNK_SECONDS = 15
 
 _whisper_pipeline = None
 _whisper_model_name = ""
 _whisper_failed = False
 _whisper_lock = threading.Lock()
-
-
-def _asr_model_name() -> str:
-    return load_config()["ASR_MODEL"]
 
 
 def _installed_faster_whisper_version() -> str:
@@ -1113,6 +1113,14 @@ def _installed_faster_whisper_version() -> str:
         return ""
 
 
+def is_asr_installed() -> bool:
+    return bool(_installed_faster_whisper_version())
+
+
+def asr_model_failed() -> bool:
+    return _whisper_failed
+
+
 def get_asr_engine_id() -> str:
     """Names the speech-to-text backend run_audio_asr will use, or "" if none.
     Stored per file in the catalog, so recordings are transcribed again when it changes.
@@ -1120,9 +1128,17 @@ def get_asr_engine_id() -> str:
     if _custom_asr_backend is not None:
         return "custom"
     version = _installed_faster_whisper_version()
-    if version and not _whisper_failed:
-        return f"faster-whisper-{version}-{_asr_model_name()}"
+    settings = load_config()
+    if version and not _whisper_failed and settings["ASR_ENABLED"]:
+        engine = f"faster-whisper-{version}-{settings['ASR_MODEL']}"
+        return f"{engine}-{settings['ASR_LANGUAGE']}" if settings["ASR_LANGUAGE"] else engine
     return ""
+
+
+def retry_failed_asr_model() -> None:
+    """Lets the next load try again, so a failed download does not last until a restart."""
+    global _whisper_failed
+    _whisper_failed = False
 
 
 def _get_whisper_pipeline(model_name: str):
@@ -1132,6 +1148,8 @@ def _get_whisper_pipeline(model_name: str):
         return None
     if _whisper_pipeline is None or _whisper_model_name != model_name:
         try:
+            # The xet download path stalled forever at 0 bytes on a real install.
+            os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
             from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
 
             # One thread per physical core; hyper-threads add little to this workload.
@@ -1150,17 +1168,57 @@ def _get_whisper_pipeline(model_name: str):
     return _whisper_pipeline
 
 
+def prepare_asr_model(should_cancel: Optional[Callable[[], bool]] = None) -> bool:
+    """Loads the speech model, downloading it once if needed. Returns False if it failed
+    or was cancelled. A download cannot be interrupted, so only the wait for it is.
+    """
+    if _custom_asr_backend is not None:
+        return True
+
+    def load() -> None:
+        with _whisper_lock:
+            _get_whisper_pipeline(load_config()["ASR_MODEL"])
+
+    loader = threading.Thread(target=load, name="SmartLexSpeechModel", daemon=True)
+    loader.start()
+    while loader.is_alive():
+        if should_cancel is not None and should_cancel():
+            return False
+        loader.join(0.2)
+    return not _whisper_failed
+
+
+def _has_audio_track(file_path: str) -> bool:
+    import av  # type: ignore
+
+    with av.open(file_path) as container:
+        return bool(container.streams.audio)
+
+
 def _transcribe_with_whisper(
-    file_path: str, should_cancel: Optional[Callable[[], bool]]
+    file_path: str,
+    should_cancel: Optional[Callable[[], bool]],
+    on_progress: Optional[Callable[[float], None]],
 ) -> Optional[str]:
     with _whisper_lock:
-        pipeline = _get_whisper_pipeline(_asr_model_name())
+        settings = load_config()
+        pipeline = _get_whisper_pipeline(settings["ASR_MODEL"])
         if pipeline is None:
             return None
+
+        from faster_whisper import decode_audio  # type: ignore
+
+        # The decoder raises an error on a video without a sound track.
+        if not _has_audio_track(file_path):
+            return ""
+        audio = decode_audio(file_path)
+        language = settings["ASR_LANGUAGE"] or pipeline.model.detect_language(audio, vad_filter=True)[0]
         # Silence and music are skipped by the built-in voice activity filter.
-        # Timestamps inside each 30 s chunk place results about every 10 s instead of 30 s.
-        segments, _info = pipeline.transcribe(
-            file_path, batch_size=ASR_BATCH_SIZE, without_timestamps=False
+        segments, info = pipeline.transcribe(
+            audio,
+            batch_size=ASR_BATCH_SIZE,
+            language=language,
+            chunk_length=SHORT_CHUNK_SECONDS if language in SHORT_CHUNK_LANGUAGES else None,
         )
         lines = []
         for segment in segments:
@@ -1169,11 +1227,15 @@ def _transcribe_with_whisper(
             text = segment.text.strip()
             if text:
                 lines.append(f"{format_timestamp(segment.start)} {text}")
+            if on_progress is not None and info.duration:
+                on_progress(min(1.0, segment.end / info.duration))
     return "\n".join(lines)
 
 
 def run_audio_asr(
-    file_path: str, should_cancel: Optional[Callable[[], bool]] = None
+    file_path: str,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[float], None]] = None,
 ) -> Optional[str]:
     """Transcribes speech as "[MM:SS] text" lines; "" means the file holds no speech.
     Returns None when it failed or `should_cancel` stopped it, so it is retried later.
@@ -1189,7 +1251,7 @@ def run_audio_asr(
     if not get_asr_engine_id():
         return None
     try:
-        return _transcribe_with_whisper(file_path, should_cancel)
+        return _transcribe_with_whisper(file_path, should_cancel, on_progress)
     except Exception as e:
         logger.warning(f"Could not transcribe {file_path}: {e}")
         return None

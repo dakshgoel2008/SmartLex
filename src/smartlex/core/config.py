@@ -4,6 +4,13 @@ from pathlib import Path
 CONFIG_FILE = Path("config.json")
 USER_DATA_DIR = Path.home() / ".smartlex"
 
+# Speech-to-text choices shown in the app: label -> (Whisper model, download size)
+SPEECH_QUALITIES = {
+    "Best quality": ("large-v3-turbo", "1.6 GB"),
+    "Balanced": ("small", "460 MB"),
+    "Fast, English only": ("base", "140 MB"),
+}
+
 DEFAULT_CONFIG = {
     "NUM_PROCESSES": 8,
     "TOP_KEYWORDS": 150,
@@ -65,8 +72,11 @@ DEFAULT_CONFIG = {
     "INDEX_FILE": "index.slex",
     "CATALOG_FILE": "smartlex_catalog.db",
     "AUTOCOMPLETE_FILE": "autocomplete_words.json",
-    # Whisper model for speech-to-text: "tiny", "base", "small", "medium" or "large-v3-turbo"
-    "ASR_MODEL": "small",
+    # Speech-to-text is opt-in because its model is downloaded on first use.
+    "ASR_ENABLED": False,
+    "ASR_MODEL": "large-v3-turbo",
+    # Language code such as "hi" or "en"; empty detects it per file.
+    "ASR_LANGUAGE": "",
 }
 
 
@@ -77,6 +87,19 @@ def get_app_data_dir() -> Path:
     """
     USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
     return USER_DATA_DIR
+
+
+def save_user_setting(key: str, value) -> None:
+    """Stores one setting in the config file load_config reads, keeping the other settings."""
+    config_file = CONFIG_FILE if CONFIG_FILE.exists() else get_app_data_dir() / "config.json"
+    settings = {}
+    if config_file.exists():
+        try:
+            settings = json.loads(config_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    settings[key] = value
+    config_file.write_text(json.dumps(settings, indent=2), encoding="utf-8")
 
 
 def load_config() -> dict:

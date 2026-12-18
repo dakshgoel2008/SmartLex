@@ -1,18 +1,29 @@
 """Audio search tests: the background speech pass, its cache, and the catalog columns it uses."""
 
+import json
 import sqlite3
+import sys
 import tempfile
+import types
 import unittest
 import wave
 from pathlib import Path
 from unittest import mock
 
-from smartlex.core import processor
+from smartlex.core import config, media_extractors, processor
 from smartlex.core.catalog import CatalogDB
-from smartlex.core.media_extractors import register_asr_backend
+from smartlex.core.media_extractors import (
+    get_asr_engine_id,
+    prepare_asr_model,
+    register_asr_backend,
+    retry_failed_asr_model,
+    run_audio_asr,
+)
 from smartlex.core.native_engine import SmartLexEngine
 from smartlex.core.processor import process_all_batches
 from smartlex.core.watcher import RealTimeFileWatcher
+from smartlex.gui.file_actions import build_play_command
+from smartlex.gui.result_formatting import find_playback_start
 
 
 def write_silent_wav(path: Path, seconds: int = 1) -> None:
@@ -161,6 +172,164 @@ class TestAsrPass(AudioTestCase):
 
         self.assertEqual(self.transcribed, [])
         self.assertEqual(self.search_paths("planning meeting"), [str(wav)])
+
+
+class TestWatcherSpeechPass(AudioTestCase):
+    def test_saved_recording_is_transcribed_in_the_background(self):
+        wav = self.make_wav("voice note")
+        watcher = RealTimeFileWatcher(self.engine, [str(self.root)], [".wav"])
+
+        watcher.notify_created_or_modified(str(wav))
+        watcher.flush_ready_events(force=True)
+        watcher._speech_thread.join(timeout=10)
+
+        self.assertEqual(self.transcribed, [str(wav)])
+        self.assertEqual(self.search_paths("quarterly budget"), [str(wav)])
+
+    def test_saved_recording_waits_when_speech_is_off(self):
+        wav = self.make_wav("voice note")
+        watcher = RealTimeFileWatcher(self.engine, [str(self.root)], [".wav"])
+
+        with mock.patch("smartlex.core.watcher.get_asr_engine_id", return_value=""):
+            watcher.notify_created_or_modified(str(wav))
+            watcher.flush_ready_events(force=True)
+
+        self.assertIsNone(watcher._speech_thread)
+        self.assertEqual(self.engine.catalog.get_asr_engines(), {str(wav): ""})
+
+
+class FakeSegment:
+    def __init__(self, start, end, text):
+        self.start, self.end, self.text = start, end, text
+
+
+class FakeWhisper:
+    """Stands in for the speech model, with the calls it is used through."""
+
+    def __init__(self, detected_language="en"):
+        self.model = mock.Mock()
+        self.model.detect_language.return_value = (detected_language, 0.9, [])
+
+    def transcribe(self, path, **options):
+        segments = [
+            FakeSegment(0.0, 50.0, " hello there "),
+            FakeSegment(50.0, 60.0, "  "),
+            FakeSegment(70.0, 100.0, "goodbye"),
+        ]
+        self.chunk_length = options["chunk_length"]
+        return iter(segments), types.SimpleNamespace(duration=100.0, language=options["language"])
+
+
+class TestWhisperBackend(unittest.TestCase):
+    def setUp(self):
+        register_asr_backend(None)
+        retry_failed_asr_model()
+        self.whisper = FakeWhisper()
+        self.settings = {"ASR_ENABLED": True, "ASR_MODEL": "small", "ASR_LANGUAGE": ""}
+        fake_package = types.ModuleType("faster_whisper")
+        fake_package.decode_audio = mock.Mock(return_value=[0.0])
+        self.fake_av = mock.MagicMock()
+        self.fake_av.open.return_value.__enter__.return_value.streams.audio = ["track"]
+        for patcher in (
+            mock.patch.dict(sys.modules, {"faster_whisper": fake_package, "av": self.fake_av}),
+            mock.patch.object(media_extractors, "_get_whisper_pipeline", return_value=self.whisper),
+            mock.patch.object(media_extractors, "_installed_faster_whisper_version", return_value="1.0"),
+            mock.patch.object(media_extractors, "load_config", return_value=self.settings),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_transcript_has_timestamps_and_skips_empty_segments(self):
+        self.assertEqual(run_audio_asr("a.wav"), "[00:00] hello there\n[01:10] goodbye")
+
+    def test_cancel_returns_none_instead_of_a_partial_transcript(self):
+        self.assertIsNone(run_audio_asr("a.wav", should_cancel=lambda: True))
+
+    def test_progress_is_reported_within_a_file(self):
+        reported = []
+        run_audio_asr("a.wav", on_progress=reported.append)
+        self.assertEqual(reported[0], 0.5)
+        self.assertEqual(reported[-1], 1.0)
+
+    def test_decoder_failure_is_not_reported_as_no_speech(self):
+        with mock.patch.object(FakeWhisper, "transcribe", side_effect=RuntimeError("bad file")):
+            self.assertIsNone(run_audio_asr("a.wav"))
+
+    def test_engine_id_names_the_model_and_a_forced_language(self):
+        self.assertEqual(get_asr_engine_id(), "faster-whisper-1.0-small")
+        self.settings["ASR_LANGUAGE"] = "hi"
+        self.assertEqual(get_asr_engine_id(), "faster-whisper-1.0-small-hi")
+
+    def test_detected_hindi_uses_short_chunks_and_english_does_not(self):
+        run_audio_asr("a.wav")
+        self.assertIsNone(self.whisper.chunk_length)
+
+        self.whisper.model.detect_language.return_value = ("hi", 0.9, [])
+        run_audio_asr("a.wav")
+        self.assertEqual(self.whisper.chunk_length, media_extractors.SHORT_CHUNK_SECONDS)
+
+    def test_video_without_sound_counts_as_no_speech(self):
+        self.fake_av.open.return_value.__enter__.return_value.streams.audio = []
+        self.assertEqual(run_audio_asr("silent.mp4"), "")
+        sys.modules["faster_whisper"].decode_audio.assert_not_called()
+
+    def test_forced_language_skips_detection(self):
+        self.settings["ASR_LANGUAGE"] = "hi"
+        run_audio_asr("a.wav")
+        self.whisper.model.detect_language.assert_not_called()
+        self.assertEqual(self.whisper.chunk_length, media_extractors.SHORT_CHUNK_SECONDS)
+
+
+class TestSpeechIsOptIn(unittest.TestCase):
+    def setUp(self):
+        register_asr_backend(None)
+        retry_failed_asr_model()
+
+    def test_no_engine_and_no_transcript_until_enabled(self):
+        with mock.patch.object(media_extractors, "_installed_faster_whisper_version", return_value="1.0"), \
+                mock.patch.object(media_extractors, "load_config", return_value=dict(config.DEFAULT_CONFIG)), \
+                mock.patch.object(media_extractors, "_transcribe_with_whisper") as transcribe:
+            self.assertEqual(get_asr_engine_id(), "")
+            self.assertIsNone(run_audio_asr("a.wav"))
+        transcribe.assert_not_called()
+
+    def test_failed_model_load_stops_the_engine_until_retried(self):
+        broken = types.ModuleType("faster_whisper")
+        broken.WhisperModel = mock.Mock(side_effect=OSError("no network"))
+        broken.BatchedInferencePipeline = mock.Mock()
+        settings = dict(config.DEFAULT_CONFIG, ASR_ENABLED=True, ASR_MODEL="broken-model")
+        with mock.patch.dict(sys.modules, {"faster_whisper": broken}), \
+                mock.patch.object(media_extractors, "_installed_faster_whisper_version", return_value="1.0"), \
+                mock.patch.object(media_extractors, "load_config", return_value=settings):
+            self.assertFalse(prepare_asr_model())
+            self.assertEqual(get_asr_engine_id(), "")
+            retry_failed_asr_model()
+            self.assertEqual(get_asr_engine_id(), "faster-whisper-1.0-broken-model")
+
+    def test_saved_setting_keeps_other_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({"NUM_PROCESSES": 3}), encoding="utf-8")
+            with mock.patch.object(config, "CONFIG_FILE", config_file):
+                config.save_user_setting("ASR_ENABLED", True)
+                loaded = config.load_config()
+        self.assertTrue(loaded["ASR_ENABLED"])
+        self.assertEqual(loaded["NUM_PROCESSES"], 3)
+
+
+class TestPlayFromTimestamp(unittest.TestCase):
+    def test_uses_last_timestamp_before_the_matched_word(self):
+        snippet = "[00:10] first line [01:02:03] the budget was approved [01:02:30] next"
+        self.assertEqual(find_playback_start(snippet, ["budget"]), 3723)
+
+    def test_ignores_the_duration_in_a_metadata_tag(self):
+        snippet = "[Audio WAV 16000Hz 1ch [03:30]] [00:05] the budget"
+        self.assertEqual(find_playback_start(snippet, ["budget"]), 5)
+        self.assertIsNone(find_playback_start("[Audio WAV 1ch [03:30]] budget", ["budget"]))
+
+    def test_player_commands(self):
+        self.assertEqual(build_play_command("/usr/bin/mpv", "a.mp3", 42), ["/usr/bin/mpv", "--start=42", "a.mp3"])
+        self.assertEqual(build_play_command("/usr/bin/vlc", "a.mp3", 42), ["/usr/bin/vlc", "--start-time=42", "a.mp3"])
 
 
 class TestAsrCatalogStorage(AudioTestCase):

@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Optional, Sequence, Tuple
 
 
 CATEGORY_EXTENSIONS = {
@@ -184,6 +184,25 @@ def highlight_snippet_html(snippet: str, matched_words: Iterable[str]) -> str:
         last_end = match.end()
     html_pieces.append(html.escape(snippet[last_end:]))
     return "".join(html_pieces)
+
+
+# "[02:18]" or "[01:02:18]". A closing "]]" is a duration inside a metadata tag, not a position.
+_SNIPPET_TIMESTAMP_PATTERN = re.compile(r"\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\](?!\])")
+
+
+def find_playback_start(snippet: str, matched_words: Sequence[str]) -> Optional[int]:
+    """Returns the second of the last timestamp before the first matched word in a snippet."""
+    lower_snippet = snippet.lower()
+    positions = [lower_snippet.find(word.lower()) for word in matched_words]
+    first_match = min((p for p in positions if p >= 0), default=len(snippet))
+
+    start = None
+    for timestamp in _SNIPPET_TIMESTAMP_PATTERN.finditer(snippet):
+        if timestamp.start() > first_match:
+            break
+        hours, minutes, seconds = (int(part or 0) for part in timestamp.groups())
+        start = hours * 3600 + minutes * 60 + seconds
+    return start
 
 
 # Matches the progress messages emitted by `processor.process_all_batches()`:
