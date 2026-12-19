@@ -1,6 +1,7 @@
 PyQt5>=5.15.9
 Pillow>=10.0.0
-PyMuPDF>=1.23.8
+PyMuPDF>=1.23.8; sys_platform != "darwin" or platform_machine != "x86_64"
+PyMuPDF>=1.23.8,<2; sys_platform == "darwin" and platform_machine == "x86_64"
 watchdog>=7.1; python_version >= "3.11"
 watchdog>=3.0.0; python_version < "3.11"
 rapidocr>=3.0.0
