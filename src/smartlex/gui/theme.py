@@ -171,7 +171,8 @@ QPushButton#FilterPill:checked { background: $soft; color: $accent; border-color
 QPushButton#Row { background: transparent; border: 1px solid transparent; text-align: left; padding: 0; }
 QPushButton#Row:hover { background: $hover; }
 QPushButton#Row:focus { border-color: $accent; }
-QPushButton#Choice { background: $surface; border: 1px solid $line; border-radius: 12px; padding: 0; }
+QPushButton#Choice { background: $surface; border: 1px solid $line; border-radius: 12px; padding: 0;
+    min-height: 58px; }
 QPushButton#Choice:hover { background: $hover; }
 QPushButton#Choice:checked { background: $soft; border-color: $accent; }
 QPushButton#Choice:focus { border-color: $accent; }

@@ -1,6 +1,7 @@
 import concurrent.futures
 import os
 from collections import Counter
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from smartlex.core.catalog import CatalogDB
@@ -20,7 +21,12 @@ from smartlex.core.media_extractors import (
     run_image_ocr,
 )
 from smartlex.core.native_engine import SmartLexEngine
-from smartlex.core.text_extraction import extract_text_from_file, is_image_file, is_media_file
+from smartlex.core.text_extraction import (
+    PLAIN_TEXT_EXTENSIONS,
+    extract_text_from_file,
+    is_image_file,
+    is_media_file,
+)
 
 logger = setup_logger(__name__)
 
@@ -30,6 +36,11 @@ CONTENT_BATCH_SIZE = 32
 # OCR takes seconds per image, so results are published in small batches to make
 # them searchable soon after each image is read.
 OCR_BATCH_SIZE = 4
+
+# A file that crashed the app this often is only searchable by name until it changes.
+MAX_CRASHES = 2
+# Shutting the computer down during a long recording looks like a crash, so be more patient.
+MAX_RECORDING_CRASHES = 5
 
 
 def extract_keywords_from_file(file_path: str) -> List[str]:
@@ -41,22 +52,38 @@ def extract_keywords_from_file(file_path: str) -> List[str]:
 def _extract_file_record(
     path: str, include_ocr: bool = True, include_asr: bool = True
 ) -> Optional[Record]:
-    """Extracts one file. Returns None if it is gone; on failure returns empty text
-    so the file stays searchable by name and the run continues.
+    """Extracts one file. Returns None if it is gone, locked or still in the cloud, so that it is
+    tried again later. A damaged file gets empty text and stays searchable by name.
     """
     stat_info = CatalogDB.stat_file(path)
     if stat_info is None:
         return None
     mtime_ns, file_size = stat_info
+    content_hash = CatalogDB.compute_file_hash(path)
+    if not content_hash:
+        return None
 
     try:
         text = extract_text_from_file(path, include_ocr=include_ocr, include_asr=include_asr)
     except Exception as e:
         logger.error(f"Could not extract text from {path}: {e}")
         text = ""
-
-    content_hash = CatalogDB.compute_file_hash(path)
     return (path, mtime_ns, file_size, content_hash, text or "")
+
+
+def _extract_contents(path: str) -> Optional[Record]:
+    """Reads a file without OCR and speech-to-text, which run later."""
+    return _extract_file_record(path, include_ocr=False, include_asr=False)
+
+
+def _name_only_record(engine: SmartLexEngine, path: str) -> Optional[Record]:
+    """The record of a file that crashes the app. It is read again only after it changes."""
+    logger.warning(f"Reading this file crashed the app before, so only its name is indexed: {path}")
+    engine.catalog.forget_interrupted_reads([path])
+    stat_info = CatalogDB.stat_file(path)
+    if stat_info is None:
+        return None
+    return (path, *stat_info, CatalogDB.compute_file_hash(path), "")
 
 
 def process_batch(batch_file: str) -> dict:
@@ -95,10 +122,22 @@ def _read_paths_from_batch_files(batch_files: List[str]) -> List[str]:
     return paths
 
 
-def _rebuild_index_from_catalog(engine: SmartLexEngine) -> None:
-    for path, mtime_ns, file_size, text in engine.catalog.iter_all_documents():
-        if os.path.exists(path):
-            engine.index_text(path, text, mtime_ns, file_size)
+def _remove_deleted_files(engine: SmartLexEngine, paths: List[str]) -> None:
+    """Removes files from the search. Those on a drive that is not connected stay in the
+    catalog, so they do not have to be read again when the drive is back.
+    """
+    missing_drives = {drive for drive in {Path(path).anchor for path in paths} if not os.path.exists(drive)}
+    for path in paths:
+        if Path(path).anchor in missing_drives:
+            engine.native_index.remove_document(path)
+    engine.remove_documents([path for path in paths if Path(path).anchor not in missing_drives])
+
+
+def _plan_batches(paths: List[str], crashes: Dict[str, int]) -> List[List[str]]:
+    """Groups files for reading. Files that may have crashed the app come last, one at a time."""
+    trusted = [path for path in paths if path not in crashes]
+    batches = [trusted[i : i + CONTENT_BATCH_SIZE] for i in range(0, len(trusted), CONTENT_BATCH_SIZE)]
+    return batches + [[path] for path in paths if path in crashes]
 
 
 def _ocr_image_record(path: str, ocr_text_by_hash: Dict[str, str]) -> Optional[Record]:
@@ -108,14 +147,13 @@ def _ocr_image_record(path: str, ocr_text_by_hash: Dict[str, str]) -> Optional[R
         return None
     mtime_ns, file_size = stat_info
     content_hash = CatalogDB.compute_file_hash(path)
+    if not content_hash:
+        return None
 
     # Identical copies of a picture (same bytes) are read only once.
-    if content_hash and content_hash in ocr_text_by_hash:
-        ocr_text = ocr_text_by_hash[content_hash]
-    else:
-        ocr_text = run_image_ocr(path)
-        if content_hash:
-            ocr_text_by_hash[content_hash] = ocr_text
+    if content_hash not in ocr_text_by_hash:
+        ocr_text_by_hash[content_hash] = run_image_ocr(path)
+    ocr_text = ocr_text_by_hash[content_hash]
 
     text = combine_image_text(read_image_metadata(path), ocr_text)
     return (path, mtime_ns, file_size, content_hash, text)
@@ -145,6 +183,7 @@ def run_ocr_pass(
     logger.info(f"Reading text in {len(pending)} image(s) with {ocr_engine}.")
     if progress_callback:
         progress_callback(f"Reading text in images: 0/{len(pending)} images...")
+    crashes = engine.catalog.get_interrupted_reads()
     ocr_text_by_hash: Dict[str, str] = {}
     batch: List[Record] = []
     processed = 0
@@ -153,7 +192,11 @@ def run_ocr_pass(
         if should_cancel is not None and should_cancel():
             break
 
-        record = _ocr_image_record(path, ocr_text_by_hash)
+        if crashes.get(path, 0) >= MAX_CRASHES:
+            record = _name_only_record(engine, path)
+        else:
+            with engine.catalog.reading([path]):
+                record = _ocr_image_record(path, ocr_text_by_hash)
         if get_ocr_engine_id() != ocr_engine:
             # The engine failed to start or was swapped. Recording this image as read
             # would stop it from ever being retried, so leave the rest for the next sync.
@@ -192,6 +235,8 @@ def _transcribe_media_record(
         return None
     mtime_ns, file_size = stat_info
     content_hash = CatalogDB.compute_file_hash(path)
+    if not content_hash:
+        return None
     try:
         text = extract_text_from_file(path, include_asr=False)
     except Exception as e:
@@ -202,13 +247,12 @@ def _transcribe_media_record(
     if find_and_parse_sidecar_subtitles(path):
         return (path, mtime_ns, file_size, content_hash, text)
 
-    transcript = engine.catalog.get_transcript(content_hash, asr_engine) if content_hash else None
+    transcript = engine.catalog.get_transcript(content_hash, asr_engine)
     if transcript is None:
         transcript = run_audio_asr(path, should_cancel, on_progress)
         if transcript is None or get_asr_engine_id() != asr_engine:
             return None
-        if content_hash:
-            engine.catalog.save_transcript(content_hash, asr_engine, transcript)
+        engine.catalog.save_transcript(content_hash, asr_engine, transcript)
 
     text = "\n".join(part for part in (text, transcript) if part)
     return (path, mtime_ns, file_size, content_hash, text)
@@ -252,6 +296,7 @@ def run_asr_pass(
         return 0
     if progress_callback:
         progress_callback(f"Transcribing audio: 0/{len(pending)} files...")
+    crashes = engine.catalog.get_interrupted_reads()
     processed = 0
 
     def report_file_progress(fraction: float) -> None:
@@ -264,9 +309,13 @@ def run_asr_pass(
     for path in pending:
         if cancelled():
             break
-        record = _transcribe_media_record(
-            engine, path, asr_engine, should_cancel, report_file_progress
-        )
+        if crashes.get(path, 0) >= MAX_RECORDING_CRASHES:
+            record = _name_only_record(engine, path)
+        else:
+            with engine.catalog.reading([path]):
+                record = _transcribe_media_record(
+                    engine, path, asr_engine, should_cancel, report_file_progress
+                )
         if get_asr_engine_id() != asr_engine:
             logger.warning("Speech engine changed during indexing; remaining files are left for the next sync.")
             break
@@ -282,6 +331,13 @@ def run_asr_pass(
             on_tier_ready(engine)
 
     return processed
+
+
+def _was_misread_by_old_version(path: str, is_empty: bool) -> bool:
+    """Versions before 2.2 lost letters of Windows text files and skipped locked files forever."""
+    if is_image_file(path) or is_media_file(path):
+        return False
+    return is_empty or Path(path).suffix.lower() in PLAIN_TEXT_EXTENSIONS
 
 
 def process_all_batches(
@@ -308,15 +364,14 @@ def process_all_batches(
 
     all_paths = _read_paths_from_batch_files(batch_files)
 
-    # No usable index file: rebuild from the catalog. Must run before moves and
-    # deletions, which would make the index non-empty and skip the rebuild.
-    if len(engine) == 0:
-        _rebuild_index_from_catalog(engine)
+    # Needed when the index file was missing, damaged or older than the catalog.
+    engine.restore_missing_documents()
 
+    engine.catalog.read_again_after_update(_was_misread_by_old_version)
     to_index, unchanged, deleted, moved = engine.catalog.detect_moves_and_plan_sync(all_paths)
 
     if deleted:
-        engine.remove_documents(deleted)
+        _remove_deleted_files(engine, deleted)
         logger.info(f"Removed {len(deleted)} deleted file(s) from index.")
 
     for old_path, new_path, new_mtime_ns, file_size in moved:
@@ -337,24 +392,21 @@ def process_all_batches(
 
         max_workers = min(cfg.get("NUM_PROCESSES", 8), os.cpu_count() or 4)
         total = len(to_index)
+        done = 0
+        crashes = engine.catalog.get_interrupted_reads()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for start in range(0, total, CONTENT_BATCH_SIZE):
+            for batch in _plan_batches(to_index, crashes):
                 if cancelled():
                     return engine
-                chunk = to_index[start : start + CONTENT_BATCH_SIZE]
-                records = [
-                    record
-                    for record in executor.map(
-                        lambda path: _extract_file_record(
-                            path, include_ocr=False, include_asr=False
-                        ),
-                        chunk,
-                    )
-                    if record is not None
-                ]
-                engine.add_documents_batch(records)
+                if crashes.get(batch[0], 0) >= MAX_CRASHES:
+                    record = _name_only_record(engine, batch[0])
+                    engine.add_documents_batch([record] if record else [])
+                else:
+                    with engine.catalog.reading(batch):
+                        records = executor.map(_extract_contents, batch)
+                        engine.add_documents_batch([record for record in records if record])
 
-                done = min(start + CONTENT_BATCH_SIZE, total)
+                done += len(batch)
                 if progress_callback:
                     progress_callback(
                         f"Indexing contents: {done}/{total} files "

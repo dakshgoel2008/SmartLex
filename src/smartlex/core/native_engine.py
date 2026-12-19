@@ -1,11 +1,13 @@
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from smartlex.core.catalog import CatalogDB
+from smartlex.core.catalog import CatalogDB, is_damage
 from smartlex.core.logger import setup_logger
 from smartlex.core.text_extraction import has_line_timestamps
 
@@ -42,12 +44,15 @@ stem_word = _core.stem_word
 edit_distance = _core.edit_distance
 
 
+# About 5,000 pages; more from one file would only slow everything down.
+MAX_TEXT_LENGTH = 10_000_000
+
+
 def _clean_text(text: str) -> str:
-    """The C++ core takes NUL-terminated strings, so a NUL byte inside text would be
-    rejected. NUL bytes are common in EXIF fields and UTF-16 files read as UTF-8."""
-    if text and "\x00" in text:
-        return text.replace("\x00", " ")
-    return text or ""
+    """Limits the length and removes NUL bytes, which the C++ core does not take.
+    They are common in EXIF fields.
+    """
+    return (text or "")[:MAX_TEXT_LENGTH].replace("\x00", " ")
 
 
 # "[02:18]" or "[01:02:18]" at the start of a transcript or subtitle line.
@@ -171,6 +176,12 @@ class SmartLexEngine:
             self.catalog.remove_documents(path_list)
         return removed
 
+    def hide_documents(self, paths: Iterable[str]) -> int:
+        """Takes files out of the search but keeps their text in the catalog, so that they need
+        not be read again if they come back. The next sync forgets those that stay away.
+        """
+        return sum(bool(self.native_index.remove_document(path)) for path in paths)
+
     def search_detailed(
         self, query: str, max_results: int = 100, with_snippets: bool = True
     ) -> List[Dict[str, Any]]:
@@ -205,24 +216,53 @@ class SmartLexEngine:
         return self.native_index.suggest_autocomplete(prefix, max_words)
 
     def save(self, index_file: Optional[str] = None) -> bool:
-        """Saves the compressed binary `.slex` index to disk."""
+        """Saves the .slex index. Returns False if it could not be written, e.g. on a full disk."""
         target = str(index_file or self.index_file)
-        Path(target).parent.mkdir(parents=True, exist_ok=True)
-        return self.native_index.save_binary(target)
+        started = time.time()
+        try:
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            if not self.native_index.save_binary(target):
+                return False
+            # load() applies catalog changes newer than the file, so it must not look newer
+            # than changes made while it was being written.
+            os.utime(target, (started, started))
+            return True
+        except (OSError, RuntimeError) as e:
+            logger.error(f"Could not save the index: {e}")
+            return False
 
     def load(self, index_file: Optional[str] = None) -> bool:
-        """Loads the .slex index, then applies catalog changes made after it was last saved."""
+        """Loads the .slex index, then applies catalog changes made after it was last saved.
+        Returns False if there is no usable index; the next sync then rebuilds it.
+        """
         target = str(index_file or self.index_file)
-        if not Path(target).exists():
+        try:
+            saved_at = os.path.getmtime(target)
+            if not self.native_index.load_binary(target):
+                logger.warning("The index is damaged or from an old version. It is rebuilt from the catalog.")
+                return False
+        except (OSError, RuntimeError, MemoryError) as e:
+            logger.info(f"No index was loaded: {e}")
             return False
-        saved_at = os.path.getmtime(target)
-        if not self.native_index.load_binary(target):
-            return False
-        for path, mtime_ns, file_size, text in self.catalog.iter_documents_updated_after(saved_at):
+
+        try:
+            for path, mtime_ns, file_size, text in self.catalog.iter_documents_updated_after(saved_at):
+                if os.path.exists(path):
+                    self.index_text(path, text, mtime_ns, file_size)
+            self._drop_deleted_files()
+        except sqlite3.DatabaseError as e:
+            if not is_damage(e):
+                raise
+            self.catalog.start_over()
+        return True
+
+    def restore_missing_documents(self) -> None:
+        """Adds files that are in the catalog but not in the index, without reading them again."""
+        indexed = set(self.native_index.get_all_paths())
+        missing = [path for path in self.catalog.get_all_metadata() if path not in indexed]
+        for path, mtime_ns, file_size, text in self.catalog.iter_documents(missing):
             if os.path.exists(path):
                 self.index_text(path, text, mtime_ns, file_size)
-        self._drop_deleted_files()
-        return True
 
     def _drop_deleted_files(self) -> None:
         """Removes files deleted after the last save; only the catalog recorded that."""

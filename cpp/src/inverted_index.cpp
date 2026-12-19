@@ -18,7 +18,13 @@ namespace {
 constexpr char kMagicHeader[4] = {'S', 'L', 'E', 'X'};
 // Version 2: tokenizer splits words on Unicode punctuation. Older index files are
 // rejected on load and rebuilt from the catalog's stored text.
-constexpr uint32_t kFormatVersion = 2;
+// Version 3 adds a checksum at the end of the file; version 2 files can still be read.
+constexpr uint32_t kFormatVersion = 3;
+constexpr uint32_t kOldestReadableVersion = 2;
+
+// Files that change often leave old versions behind. They are dropped once they hold
+// more words than the current versions do, plus this many.
+constexpr uint64_t kMinDeletedTokensToCompact = 1'000'000;
 
 // Extract basename and lowercase extension from a file path
 void split_path_info(const std::string& path, std::string& out_filename, std::string& out_ext) {
@@ -72,6 +78,48 @@ std::string read_string(std::ifstream& in) {
     return s;
 }
 
+// FNV-1a over 8 bytes at a time, mixed so that changes cannot cancel each other out.
+uint64_t compute_checksum(std::ifstream& in, uint64_t size) {
+    std::vector<uint64_t> block(8192);
+    const uint64_t block_bytes = block.size() * sizeof(uint64_t);
+    uint64_t hash = 14695981039346656037ULL;
+    while (size > 0 && in) {
+        const uint64_t count = std::min(size, block_bytes);
+        std::fill(block.begin(), block.end(), 0);
+        in.read(reinterpret_cast<char*>(block.data()), static_cast<std::streamsize>(count));
+        for (uint64_t word : block) {
+            hash = (hash ^ word) * 1099511628211ULL;
+            hash ^= hash >> 32;
+        }
+        size -= count;
+    }
+    return hash;
+}
+
+bool append_checksum(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    const uint64_t checksum = compute_checksum(in, std::filesystem::file_size(file));
+    const bool read_back = in.good();
+    in.close();
+
+    std::ofstream out(file, std::ios::binary | std::ios::app);
+    out.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+    out.close();
+    return read_back && !out.fail();
+}
+
+bool has_valid_checksum(const std::filesystem::path& file) {
+    const uint64_t size = std::filesystem::file_size(file);
+    uint64_t stored = 0;
+    if (size < sizeof(stored)) {
+        return false;
+    }
+    std::ifstream in(file, std::ios::binary);
+    const uint64_t expected = compute_checksum(in, size - sizeof(stored));
+    in.read(reinterpret_cast<char*>(&stored), sizeof(stored));
+    return in.good() && stored == expected;
+}
+
 }  // namespace
 
 void InvertedIndex::append_posting(CompressedPostingList& list, const Posting& posting) {
@@ -123,6 +171,7 @@ bool InvertedIndex::remove_document_unlocked(const std::string& path) {
         if (total_body_tokens_ >= documents_[doc_id].body_length) {
             total_body_tokens_ -= documents_[doc_id].body_length;
         }
+        deleted_body_tokens_ += documents_[doc_id].body_length;
     }
     path_to_doc_id_.erase(it);
     return true;
@@ -131,6 +180,43 @@ bool InvertedIndex::remove_document_unlocked(const std::string& path) {
 bool InvertedIndex::remove_document(const std::string& path) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     return remove_document_unlocked(path);
+}
+
+void InvertedIndex::compact_unlocked() {
+    std::unordered_map<uint32_t, uint32_t> new_ids;
+    std::vector<DocumentMeta> kept;
+    kept.reserve(active_doc_count_);
+    for (DocumentMeta& meta : documents_) {
+        if (meta.is_deleted) {
+            continue;
+        }
+        const uint32_t new_id = static_cast<uint32_t>(kept.size());
+        new_ids[meta.doc_id] = new_id;
+        path_to_doc_id_[meta.path] = new_id;
+        meta.doc_id = new_id;
+        kept.push_back(std::move(meta));
+    }
+    documents_ = std::move(kept);
+
+    for (auto* postings : {&exact_postings_, &stem_postings_}) {
+        for (auto it = postings->begin(); it != postings->end();) {
+            CompressedPostingList kept_list;
+            for (Posting& posting : decode_postings(it->second)) {
+                auto id = new_ids.find(posting.doc_id);
+                if (id != new_ids.end()) {
+                    posting.doc_id = id->second;
+                    append_posting(kept_list, posting);
+                }
+            }
+            if (kept_list.doc_count == 0) {
+                it = postings->erase(it);
+            } else {
+                it->second = std::move(kept_list);
+                ++it;
+            }
+        }
+    }
+    deleted_body_tokens_ = 0;
 }
 
 bool InvertedIndex::rename_document(const std::string& old_path, const std::string& new_path) {
@@ -178,6 +264,9 @@ uint32_t InvertedIndex::add_document(const std::string& path,
     std::unique_lock<std::shared_mutex> lock(mutex_);
     // If this path was already indexed, tombstone the old version first
     remove_document_unlocked(path);
+    if (deleted_body_tokens_ > total_body_tokens_ + kMinDeletedTokensToCompact) {
+        compact_unlocked();
+    }
 
     uint32_t doc_id = static_cast<uint32_t>(documents_.size());
 
@@ -858,6 +947,7 @@ bool InvertedIndex::save_binary(const std::string& file_path) const {
     }
 
     std::error_code ec;
+    written = written && append_checksum(temp);
     if (written) {
         std::filesystem::rename(temp, target, ec);
     }
@@ -931,7 +1021,10 @@ bool InvertedIndex::load_binary(const std::string& file_path) {
 
     uint32_t version = 0;
     in.read(reinterpret_cast<char*>(&version), sizeof(version));
-    if (!in || version != kFormatVersion) {
+    if (!in || version < kOldestReadableVersion || version > kFormatVersion) {
+        return false;
+    }
+    if (version >= 3 && !has_valid_checksum(utf8_to_path(file_path))) {
         return false;
     }
 
@@ -949,6 +1042,7 @@ bool InvertedIndex::load_binary(const std::string& file_path) {
     std::vector<DocumentMeta> new_docs(doc_table_size);
     std::unordered_map<std::string, uint32_t> new_path_map;
     new_path_map.reserve(doc_table_size);
+    uint64_t deleted_tokens = 0;
 
     for (uint32_t i = 0; i < doc_table_size; ++i) {
         DocumentMeta& meta = new_docs[i];
@@ -963,7 +1057,12 @@ bool InvertedIndex::load_binary(const std::string& file_path) {
         in.read(reinterpret_cast<char*>(&deleted_flag), sizeof(deleted_flag));
         meta.is_deleted = (deleted_flag != 0);
 
-        if (!meta.is_deleted) {
+        if (!in || meta.doc_id != i) {
+            return false;
+        }
+        if (meta.is_deleted) {
+            deleted_tokens += meta.body_length;
+        } else {
             new_path_map[meta.path] = meta.doc_id;
         }
     }
@@ -1006,6 +1105,7 @@ bool InvertedIndex::load_binary(const std::string& file_path) {
     stem_postings_ = std::move(new_stem);
     active_doc_count_ = static_cast<size_t>(active_docs);
     total_body_tokens_ = total_tokens;
+    deleted_body_tokens_ = deleted_tokens;
     return true;
 }
 

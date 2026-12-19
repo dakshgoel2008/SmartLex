@@ -195,7 +195,7 @@ class TestPhase2ZeroWaitAndWatcher(unittest.TestCase):
                 thread.join(2.0)
                 self.assertFalse(thread.is_alive(), f"notify_moved hung on {old_path}")
 
-            self.assertEqual(watcher._pending_deletes, {notes})
+            self.assertEqual(watcher._missing_files, {notes})
             self.assertEqual(watcher._pending_upserts, {})
 
     def test_request_stop_returns_at_once_and_threads_finish(self):

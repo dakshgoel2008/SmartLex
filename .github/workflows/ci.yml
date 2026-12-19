@@ -40,7 +40,7 @@ jobs:
       - name: Build and install SmartLex
         run: |
           python -m pip install --upgrade pip
-          python -m pip install .
+          python -m pip install ".[audio]"
 
       - name: Run tests
         run: python -m unittest discover -s tests -v

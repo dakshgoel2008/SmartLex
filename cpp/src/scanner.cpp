@@ -108,7 +108,8 @@ void FileScanner::list_directory(const std::string& dir,
         }
 
         std::string name = path_to_utf8(entry.path().filename());
-        if (entry.is_directory(entry_ec)) {
+        // Windows junctions count as directories for is_directory(), but can form endless loops.
+        if (entry.symlink_status(entry_ec).type() == fs::file_type::directory) {
             if (!is_excluded_directory(name)) {
                 subdirs.push_back(path_to_utf8(entry.path()));
             }

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartlex-search"
-version = "2.1.0.post1"
+version = "2.2.0"
 authors = [
   { name = "Daksh Goel" },
 ]
@@ -31,7 +31,9 @@ dependencies = [
     "PyQt5>=5.15.9",
     "Pillow>=10.0.0",
     "PyMuPDF>=1.23.8",
-    "watchdog>=3.0.0",
+    # Older versions miss edits in folders that were moved in. 7 needs Python 3.11.
+    "watchdog>=7.1; python_version >= '3.11'",
+    "watchdog>=3.0.0; python_version < '3.11'",
     "rapidocr>=3.0.0",
     "onnxruntime>=1.17.0",
 ]
@@ -60,7 +62,7 @@ where = ["src"]
 build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
 skip = "*-musllinux_* *-win32 *-manylinux_i686 cp314-macosx_x86_64"
 # Qt-free tests; the GUI tests run in ci.yml on real runners.
-test-command = "python -m unittest tests.test_phase1_engine tests.test_phase2_watcher_and_scanner tests.test_phase3_multimodal tests.test_phase4_gui_helpers tests.test_phase5_image_ocr tests.test_phase6_audio"
+test-command = "python -m unittest tests.test_phase1_engine tests.test_phase2_watcher_and_scanner tests.test_phase3_multimodal tests.test_phase4_gui_helpers tests.test_phase5_image_ocr tests.test_phase6_audio tests.test_phase7_faults"
 test-sources = ["tests"]
 
 [tool.cibuildwheel.linux]

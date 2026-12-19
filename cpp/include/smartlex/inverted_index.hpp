@@ -92,7 +92,7 @@ public:
     // in one step, so an interrupted save leaves the previous file intact.
     bool save_binary(const std::string& file_path) const;
 
-    // Reads a .slex file; returns false (leaving the index unchanged) if it is invalid.
+    // Reads a .slex file; returns false (leaving the index unchanged) if it is invalid or damaged.
     bool load_binary(const std::string& file_path);
 
     // Splits a raw query into terms, phrases and filters.
@@ -109,6 +109,9 @@ public:
 
 private:
     bool remove_document_unlocked(const std::string& path);
+
+    // Drops deleted documents and their postings; the caller holds `mutex_`.
+    void compact_unlocked();
 
     // Writes the .slex format to `out`; the caller holds `mutex_`.
     bool write_binary(std::ofstream& out) const;
@@ -140,6 +143,7 @@ private:
 
     size_t active_doc_count_ = 0;
     uint64_t total_body_tokens_ = 0;
+    uint64_t deleted_body_tokens_ = 0;
 };
 
 }  // namespace smartlex

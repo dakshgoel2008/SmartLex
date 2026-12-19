@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import (
 
 from smartlex.core.config import SPEECH_LANGUAGES, SPEECH_QUALITIES, load_config, save_user_setting
 from smartlex.core.media_extractors import is_asr_installed
+from smartlex.gui.error_handling import describe_error
 from smartlex.gui.theme import APPEARANCES
 from smartlex.gui.widgets import IconButton, RowButton, Toggle, make_label, make_rule
 
@@ -51,7 +52,6 @@ class QualityButton(RowButton):
     def __init__(self, quality, parent=None):
         super().__init__("radio_off", quality.name, quality.about, quality.download_size, "Choice", parent)
         self.setCheckable(True)
-        self.setMinimumHeight(60)
         self.toggled.connect(self._update_mark)
 
     def _update_mark(self, checked: bool) -> None:
@@ -62,6 +62,7 @@ class SettingsPage(QWidget):
     close_requested = pyqtSignal()
     speech_changed = pyqtSignal()
     appearance_changed = pyqtSignal(str)
+    removal_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -117,6 +118,19 @@ class SettingsPage(QWidget):
             self._build_setting("Appearance", "Match your computer or choose a look.", self.appearance_control)
         )
 
+        self.remove_button = QPushButton("Remove\u2026")
+        self.remove_button.setCursor(Qt.PointingHandCursor)
+        self.remove_button.setAccessibleName("Remove SmartLex data")
+        self.remove_button.clicked.connect(lambda: self.removal_requested.emit())
+        card_layout.addWidget(make_rule())
+        card_layout.addLayout(
+            self._build_setting(
+                "Remove SmartLex data",
+                "Delete the index, settings and speech models. Your own files stay.",
+                self.remove_button,
+            )
+        )
+
         content = QWidget()
         content.setMaximumWidth(760)
         content_layout = QVBoxLayout(content)
@@ -156,8 +170,10 @@ class SettingsPage(QWidget):
         if enabled and not self._confirm_speech_download(load_config()["ASR_MODEL"]):
             self.speech_toggle.setChecked(False)
             return
-        save_user_setting("ASR_ENABLED", enabled)
-        self.speech_changed.emit()
+        if self._save("ASR_ENABLED", enabled):
+            self.speech_changed.emit()
+        else:
+            self.speech_toggle.setChecked(not enabled)
 
     def _on_quality_chosen(self, model: str) -> None:
         cfg = load_config()
@@ -166,8 +182,10 @@ class SettingsPage(QWidget):
         if cfg["ASR_ENABLED"] and not self._confirm_speech_download(model):
             self._select_quality(cfg["ASR_MODEL"])
             return
-        save_user_setting("ASR_MODEL", model)
-        self.speech_changed.emit()
+        if self._save("ASR_MODEL", model):
+            self.speech_changed.emit()
+        else:
+            self._select_quality(cfg["ASR_MODEL"])
 
     def _select_quality(self, model: str) -> None:
         # A model set by hand in config.json has no button, so then none stays checked.
@@ -177,13 +195,21 @@ class SettingsPage(QWidget):
         self._quality_group.setExclusive(True)
 
     def _on_language_chosen(self, language: str) -> None:
-        if language != load_config()["ASR_LANGUAGE"]:
-            save_user_setting("ASR_LANGUAGE", language)
+        if language != load_config()["ASR_LANGUAGE"] and self._save("ASR_LANGUAGE", language):
             self.speech_changed.emit()
 
     def _on_appearance_chosen(self, appearance: str) -> None:
-        save_user_setting("APPEARANCE", appearance)
+        self._save("APPEARANCE", appearance)
         self.appearance_changed.emit(appearance)
+
+    def _save(self, key: str, value) -> bool:
+        """Stores a setting. Explains the problem and returns False if that is not possible."""
+        try:
+            save_user_setting(key, value)
+        except OSError as e:
+            QMessageBox.warning(self, "The setting was not saved", describe_error(e))
+            return False
+        return True
 
     def _confirm_speech_download(self, model: str) -> bool:
         """Explains the one-time download and returns True if the user accepts it."""

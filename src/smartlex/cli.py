@@ -1,13 +1,24 @@
 import argparse
+import hashlib
 import os
+import sys
 import time
 from pathlib import Path
 
-from smartlex.core.config import load_config
+from smartlex.core.config import get_app_data_dir, load_config
 from smartlex.core.native_engine import SmartLexEngine, scan_directories
 from smartlex.core.processor import process_all_batches
 from smartlex.core.search_engine import search_with_snippets
 from smartlex.core.watcher import RealTimeFileWatcher
+
+
+def open_folder_index(target_dir: str) -> SmartLexEngine:
+    """Each folder has its own index: sharing the app's would remove all other files from it."""
+    name = hashlib.blake2b(target_dir.encode("utf-8", "surrogateescape"), digest_size=8).hexdigest()
+    folder = get_app_data_dir() / "folders" / name
+    engine = SmartLexEngine(index_file=str(folder / "index.slex"), catalog_file=str(folder / "catalog.db"))
+    engine.load()
+    return engine
 
 
 def index_directory(target_dir: str, engine: SmartLexEngine, extensions: list) -> float:
@@ -61,13 +72,8 @@ def print_results(query: str, engine: SmartLexEngine) -> None:
 
 
 def interactive_loop(target_dir: str) -> None:
-    cfg = load_config()
-    extensions = cfg["SUPPORTED_FORMATS"]
-    engine = SmartLexEngine(
-        index_file=cfg.get("INDEX_FILE", "index.slex"),
-        catalog_file=cfg.get("CATALOG_FILE", "smartlex_catalog.db"),
-    )
-    engine.load()
+    extensions = load_config()["SUPPORTED_FORMATS"]
+    engine = open_folder_index(target_dir)
 
     print("=" * 76)
     print("  SmartLex C++20 Search Engine — Interactive Terminal Mode")
@@ -153,15 +159,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Older Windows terminals cannot show every character; print "?" instead of stopping.
+    sys.stdout.reconfigure(errors="replace")
+
     target_dir = os.path.abspath(args.dir)
+    if not os.path.isdir(target_dir):
+        parser.error(f"this folder does not exist: {target_dir}")
     if args.query is not None:
-        cfg = load_config()
-        engine = SmartLexEngine(
-            index_file=cfg.get("INDEX_FILE", "index.slex"),
-            catalog_file=cfg.get("CATALOG_FILE", "smartlex_catalog.db"),
-        )
-        engine.load()
-        dt = index_directory(target_dir, engine, cfg["SUPPORTED_FORMATS"])
+        engine = open_folder_index(target_dir)
+        dt = index_directory(target_dir, engine, load_config()["SUPPORTED_FORMATS"])
         print(
             f"Synced {len(engine)} files ({engine.native_index.vocabulary_size()} terms) in {dt:.1f} ms"
         )

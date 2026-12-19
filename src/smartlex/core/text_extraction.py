@@ -1,12 +1,11 @@
-import html
-import re
 import shutil
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
+import threading
 import zipfile
 from pathlib import Path
 
+from smartlex.core.files import decode_text
 from smartlex.core.logger import setup_logger
 from smartlex.core.media_extractors import (
     extract_text_audio,
@@ -16,8 +15,10 @@ from smartlex.core.media_extractors import (
     extract_text_pptx,
     extract_text_video,
     extract_text_xlsx,
-    parse_subtitle_text,
+    iter_xml,
+    read_subtitle_file,
     run_image_ocr,
+    strip_html,
 )
 
 logger = setup_logger(__name__)
@@ -30,6 +31,11 @@ except ImportError:
         import fitz  # Legacy PyMuPDF
     except ImportError:
         fitz = None
+
+if fitz is not None:
+    fitz.TOOLS.mupdf_display_errors(False)
+# PyMuPDF can crash the whole app when two threads use it at the same time.
+_pdf_lock = threading.Lock()
 
 
 def _ocr_scanned_pdf_pages(file_path: str, max_pages: int = 10) -> str:
@@ -76,7 +82,7 @@ def extract_text_pdf(file_path: str) -> str:
     if fitz is not None:
         pages_text = []
         try:
-            with fitz.open(file_path) as pdf_document:
+            with _pdf_lock, fitz.open(file_path) as pdf_document:
                 for page_num, page in enumerate(pdf_document, start=1):
                     page_str = page.get_text()
                     if page_str and page_str.strip():
@@ -93,8 +99,10 @@ def extract_text_pdf(file_path: str) -> str:
         try:
             proc = subprocess.run(
                 [pdftotext_bin, "-q", str(file_path), "-"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="ignore",
                 timeout=30,
                 check=False,
             )
@@ -135,16 +143,14 @@ def extract_text_docx(file_path: str) -> str:
                 )
             ]
             for target in xml_targets:
-                xml_bytes = zf.read(target)
-                root = ET.fromstring(xml_bytes)
-                # Extract every <w:t> text node in document order
                 paragraphs = []
-                for elem in root.iter():
-                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                    if tag == "t" and elem.text:
-                        paragraphs.append(elem.text)
-                    elif tag in ("p", "tr", "br"):
+                for event, tag, elem in iter_xml(zf, target, ("start", "end")):
+                    if event == "start" and tag in ("p", "tr", "br"):
                         paragraphs.append("\n")
+                    elif event == "end" and tag == "t" and elem.text:
+                        paragraphs.append(elem.text)
+                    elif event == "end" and tag == "p":
+                        elem.clear()
                 chunks.append("".join(paragraphs))
     except Exception as e:
         logger.error(f"Error reading DOCX {file_path}: {e}")
@@ -158,17 +164,9 @@ def extract_text_plain(file_path: str, max_bytes: int = 10 * 1024 * 1024) -> str
     try:
         with open(file_path, "rb") as f:
             raw_bytes = f.read(max_bytes)
-        text = raw_bytes.decode("utf-8", errors="ignore")
+        text = decode_text(raw_bytes)
         if str(file_path).lower().endswith((".html", ".htm")):
-            # Remove <script> and <style> blocks, then strip HTML tags
-            text = re.sub(
-                r"<(script|style)[^>]*>.*?</\1>",
-                " ",
-                text,
-                flags=re.DOTALL | re.IGNORECASE,
-            )
-            text = re.sub(r"<[^>]+>", " ", text)
-            text = html.unescape(text)
+            return strip_html(text)
         return text
     except Exception as e:
         logger.error(f"Error reading text file {file_path}: {e}")
@@ -282,8 +280,7 @@ def extract_text_from_file(
         return extract_text_video(file_path, include_asr=include_asr)
     if ext in SUBTITLE_EXTENSIONS:
         try:
-            raw = Path(file_path).read_text(encoding="utf-8", errors="ignore")
-            return parse_subtitle_text(raw)
+            return read_subtitle_file(file_path)
         except OSError:
             return ""
     if ext in PLAIN_TEXT_EXTENSIONS:

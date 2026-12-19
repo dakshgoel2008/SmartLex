@@ -23,6 +23,7 @@ from smartlex.core.media_extractors import (
 )
 from smartlex.core.native_engine import SmartLexEngine
 from smartlex.core.processor import process_all_batches
+from smartlex.core.recording import RecordingPart
 from smartlex.core.watcher import RealTimeFileWatcher
 from smartlex.gui.file_actions import build_play_command
 from smartlex.gui.result_formatting import find_playback_start
@@ -229,11 +230,12 @@ class TestWhisperBackend(unittest.TestCase):
         self.whisper = FakeWhisper()
         self.settings = {"ASR_ENABLED": True, "ASR_MODEL": "small", "ASR_LANGUAGE": ""}
         fake_package = types.ModuleType("faster_whisper")
-        fake_package.decode_audio = mock.Mock(return_value=[0.0])
-        self.fake_av = mock.MagicMock()
-        self.fake_av.open.return_value.__enter__.return_value.streams.audio = ["track"]
+        self.parts = [RecordingPart(0.0, [0.0])]
         for patcher in (
-            mock.patch.dict(sys.modules, {"faster_whisper": fake_package, "av": self.fake_av}),
+            mock.patch.dict(sys.modules, {"faster_whisper": fake_package}),
+            mock.patch.object(media_extractors, "read_parts", side_effect=lambda path: iter(self.parts)),
+            mock.patch.object(media_extractors, "get_duration", return_value=100.0),
+            mock.patch.object(media_extractors, "is_damaged_file", return_value=False),
             mock.patch.object(media_extractors, "_get_whisper_pipeline", return_value=self.whisper),
             mock.patch.object(media_extractors, "_installed_faster_whisper_version", return_value="1.0"),
             mock.patch.object(media_extractors, "load_config", return_value=self.settings),
@@ -271,9 +273,21 @@ class TestWhisperBackend(unittest.TestCase):
         self.assertEqual(self.whisper.chunk_length, media_extractors.SHORT_CHUNK_SECONDS)
 
     def test_video_without_sound_counts_as_no_speech(self):
-        self.fake_av.open.return_value.__enter__.return_value.streams.audio = []
+        self.parts = []
         self.assertEqual(run_audio_asr("silent.mp4"), "")
-        sys.modules["faster_whisper"].decode_audio.assert_not_called()
+
+    def test_later_parts_of_a_long_recording_keep_their_times(self):
+        self.parts = [RecordingPart(0.0, [0.0]), RecordingPart(1800.0, [0.0])]
+        self.assertEqual(
+            run_audio_asr("long.wav"),
+            "[00:00] hello there\n[01:10] goodbye\n[30:00] hello there\n[31:10] goodbye",
+        )
+
+    def test_damaged_file_is_not_tried_again_at_every_start(self):
+        with mock.patch.object(media_extractors, "read_parts", side_effect=ValueError("invalid data")):
+            self.assertIsNone(run_audio_asr("a.wav"))
+            media_extractors.is_damaged_file.return_value = True
+            self.assertEqual(run_audio_asr("a.wav"), "")
 
     def test_forced_language_skips_detection(self):
         self.settings["ASR_LANGUAGE"] = "hi"
@@ -297,11 +311,13 @@ class TestFastSpeech(unittest.TestCase):
             for s in range(0, 50, 10)
         ]
         fake_package = types.ModuleType("faster_whisper")
-        fake_package.decode_audio = mock.Mock(return_value=[0.0] * 50 * fast_speech.SAMPLE_RATE)
-        self.fake_av = mock.MagicMock()
-        self.fake_av.open.return_value.__enter__.return_value.streams.audio = ["track"]
+        samples = [0.0] * 50 * fast_speech.SAMPLE_RATE
         for patcher in (
-            mock.patch.dict(sys.modules, {"faster_whisper": fake_package, "av": self.fake_av}),
+            mock.patch.dict(sys.modules, {"faster_whisper": fake_package}),
+            mock.patch.object(
+                media_extractors, "read_parts", side_effect=lambda path: iter([RecordingPart(0.0, samples)])
+            ),
+            mock.patch.object(media_extractors, "get_duration", return_value=50.0),
             mock.patch.object(fast_speech, "is_installed", return_value=True),
             mock.patch.object(fast_speech, "_find_speech", side_effect=lambda audio: self.spans),
             mock.patch.object(
@@ -411,7 +427,7 @@ class TestTimestampsInTheIndex(AudioTestCase):
             [(str(wav), 1, 10, "hash-a", "[00:05] the quarterly\n[00:08] budget")]
         )
         rebuilt = SmartLexEngine(self.engine.index_file, self.engine.catalog.db_path)
-        processor._rebuild_index_from_catalog(rebuilt)
+        rebuilt.restore_missing_documents()
         self.assertEqual([hit["path"] for hit in rebuilt.search('"quarterly budget"')], [str(wav)])
 
 

@@ -1,5 +1,6 @@
 """Text and metadata extractors for office files, e-books, images, audio and video."""
 
+import errno
 import html
 import importlib.metadata
 import importlib.util
@@ -17,11 +18,14 @@ import xml.etree.ElementTree as ET
 import zipfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from smartlex.core import fast_speech
 from smartlex.core.config import FAST_SPEECH, load_config
+from smartlex.core.files import decode_text
 from smartlex.core.logger import setup_logger
+from smartlex.core.recording import get_duration, is_damaged_file, read_parts
+from smartlex.core.speech_models import load_whisper
 
 logger = setup_logger(__name__)
 
@@ -63,94 +67,102 @@ def format_timestamp(seconds: float) -> str:
     return f"[{minutes:02d}:{secs:02d}]"
 
 
+# Larger parts of an office file or e-book are skipped: a small "zip bomb" can unpack to terabytes.
+MAX_PART_BYTES = 1_000_000_000
+MAX_SHEET_TEXT_LENGTH = 10_000_000
+
+
+def _open_part(archive: zipfile.ZipFile, name: str):
+    if archive.getinfo(name).file_size > MAX_PART_BYTES:
+        raise ValueError(f"{name} is too large to read")
+    return archive.open(name)
+
+
+def _read_part(archive: zipfile.ZipFile, name: str) -> bytes:
+    with _open_part(archive, name) as part:
+        return part.read()
+
+
+def iter_xml(
+    archive: zipfile.ZipFile, name: str, events: Sequence[str] = ("end",)
+) -> Iterator[Tuple[str, str, ET.Element]]:
+    """Yields (event, tag without namespace, element) while reading a part of an office file.
+    Callers clear finished elements, so that huge files need little memory.
+    """
+    with _open_part(archive, name) as part:
+        for event, elem in ET.iterparse(part, events):
+            yield event, elem.tag.rsplit("}", 1)[-1], elem
+
+
+def _joined_text(elem: ET.Element) -> str:
+    """The text of every <t> element inside `elem`."""
+    return "".join(child.text for child in elem.iter() if child.tag.rsplit("}", 1)[-1] == "t" and child.text)
+
+
+def _read_shared_strings(archive: zipfile.ZipFile) -> List[str]:
+    """Excel stores each distinct text once, in this table; cells refer to it by number."""
+    strings: List[str] = []
+    if "xl/sharedStrings.xml" in archive.namelist():
+        for _event, tag, elem in iter_xml(archive, "xl/sharedStrings.xml"):
+            if tag == "si":
+                strings.append(_joined_text(elem))
+                elem.clear()
+    return strings
+
+
+def _cell_text(cell: ET.Element, shared_strings: List[str]) -> str:
+    cell_type = cell.attrib.get("t", "")
+    if cell_type == "inlineStr":
+        return _joined_text(cell).strip()
+    value = next((child.text for child in cell if child.tag.rsplit("}", 1)[-1] == "v"), None)
+    value = (value or "").strip()
+    if cell_type == "s" and value.isdigit():
+        return shared_strings[int(value)].strip() if int(value) < len(shared_strings) else ""
+    return value
+
+
 def extract_text_xlsx(file_path: str) -> str:
     """Extracts cell text from an .xlsx workbook, prefixing each sheet with `[Sheet: Name]`."""
     output_sections: List[str] = []
+    text_length = 0
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            namelist = set(zf.namelist())
+            shared_strings = _read_shared_strings(zf)
 
-            # 1. Load Shared Strings Table (`xl/sharedStrings.xml`)
-            shared_strings: List[str] = []
-            if "xl/sharedStrings.xml" in namelist:
-                ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-                for si in ss_root.iter():
-                    tag = si.tag.split("}")[-1] if "}" in si.tag else si.tag
-                    if tag == "si":
-                        parts = []
-                        for child in si.iter():
-                            ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
-                            if ctag == "t" and child.text:
-                                parts.append(child.text)
-                        shared_strings.append("".join(parts))
-
-            # 2. Map sheet filenames (`xl/worksheets/sheet1.xml`) to human-readable tab names
+            # Map sheet files ("xl/worksheets/sheet1.xml") to the names shown on the tabs
             sheet_names: Dict[str, str] = {}
-            if "xl/workbook.xml" in namelist:
-                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-                sheet_idx = 1
-                for elem in wb_root.iter():
-                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if "xl/workbook.xml" in zf.namelist():
+                for _event, tag, elem in iter_xml(zf, "xl/workbook.xml"):
                     if tag == "sheet":
-                        name = elem.attrib.get("name", f"Sheet{sheet_idx}")
-                        sheet_names[f"xl/worksheets/sheet{sheet_idx}.xml"] = name
-                        sheet_idx += 1
+                        number = len(sheet_names) + 1
+                        sheet_names[f"xl/worksheets/sheet{number}.xml"] = elem.attrib.get("name", f"Sheet{number}")
 
-            # 3. Parse every worksheet in numerical order
             worksheet_files = sorted(
-                [
-                    f
-                    for f in namelist
-                    if f.startswith("xl/worksheets/sheet") and f.endswith(".xml")
-                ],
-                key=lambda x: [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", x)],
+                (
+                    name
+                    for name in zf.namelist()
+                    if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+                ),
+                key=lambda name: [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)],
             )
-
-            for ws_file in worksheet_files:
-                tab_name = sheet_names.get(ws_file, Path(ws_file).stem)
-                ws_root = ET.fromstring(zf.read(ws_file))
-                rows_text: List[str] = []
-
-                for elem in ws_root.iter():
-                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                    if tag == "row":
-                        row_cells: List[str] = []
-                        for cell in elem:
-                            ctag = cell.tag.split("}")[-1] if "}" in cell.tag else cell.tag
-                            if ctag != "c":
-                                continue
-                            cell_type = cell.attrib.get("t", "")
-                            val_text = ""
-
-                            if cell_type == "inlineStr":
-                                parts = [
-                                    n.text
-                                    for n in cell.iter()
-                                    if (n.tag.split("}")[-1] if "}" in n.tag else n.tag) == "t"
-                                    and n.text
-                                ]
-                                val_text = "".join(parts)
-                            else:
-                                for sub in cell:
-                                    stag = sub.tag.split("}")[-1] if "}" in sub.tag else sub.tag
-                                    if stag == "v" and sub.text is not None:
-                                        raw_v = sub.text.strip()
-                                        if cell_type == "s" and raw_v.isdigit():
-                                            idx = int(raw_v)
-                                            if 0 <= idx < len(shared_strings):
-                                                val_text = shared_strings[idx]
-                                        else:
-                                            val_text = raw_v
-                                        break
-
-                            if val_text.strip():
-                                row_cells.append(val_text.strip())
-
-                        if row_cells:
-                            rows_text.append(" | ".join(row_cells))
-
-                if rows_text:
-                    output_sections.append(f"[Sheet: {tab_name}] " + "\n".join(rows_text))
+            for worksheet_file in worksheet_files:
+                rows: List[str] = []
+                for _event, tag, elem in iter_xml(zf, worksheet_file):
+                    if tag != "row":
+                        continue
+                    cells = [
+                        _cell_text(cell, shared_strings) for cell in elem if cell.tag.rsplit("}", 1)[-1] == "c"
+                    ]
+                    row = " | ".join(cell for cell in cells if cell)
+                    elem.clear()
+                    if row:
+                        rows.append(row)
+                        text_length += len(row)
+                    if text_length > MAX_SHEET_TEXT_LENGTH:
+                        break
+                if rows:
+                    tab_name = sheet_names.get(worksheet_file, Path(worksheet_file).stem)
+                    output_sections.append(f"[Sheet: {tab_name}] " + "\n".join(rows))
 
     except Exception as e:
         logger.error(f"Error extracting XLSX {file_path}: {e}")
@@ -179,7 +191,7 @@ def extract_text_pptx(file_path: str) -> str:
 
             for slide_file in slide_files:
                 slide_num = int(re.search(r"(\d+)", slide_file).group(1))
-                root = ET.fromstring(zf.read(slide_file))
+                root = ET.fromstring(_read_part(zf, slide_file))
 
                 texts: List[str] = []
                 for elem in root.iter():
@@ -190,7 +202,7 @@ def extract_text_pptx(file_path: str) -> str:
                 # Also check speaker notes for this slide (`ppt/notesSlides/notesSlideN.xml`)
                 notes_file = f"ppt/notesSlides/notesSlide{slide_num}.xml"
                 if notes_file in namelist:
-                    notes_root = ET.fromstring(zf.read(notes_file))
+                    notes_root = ET.fromstring(_read_part(zf, notes_file))
                     for elem in notes_root.iter():
                         tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
                         if tag == "t" and elem.text and elem.text.strip():
@@ -208,17 +220,17 @@ def extract_text_pptx(file_path: str) -> str:
     return "\n".join(slide_sections)
 
 
-def _strip_html_to_text(raw_html: str) -> str:
-    """Helper to strip scripts, styles, and HTML/XHTML tags cleanly."""
-    cleaned = re.sub(
-        r"<(script|style)[^>]*>.*?</\1>",
-        " ",
-        raw_html,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-    cleaned = html.unescape(cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+# Tags that are never closed must not make these patterns search the rest of the file again
+# and again, which would take hours on a large page.
+_SCRIPT_PATTERN = re.compile(r"<(script|style)\b[^<>]*>.*?(?:</\1[^<>]*>|\Z)", re.DOTALL | re.IGNORECASE)
+_TAG_PATTERN = re.compile(r"<[^<>]+>")
+
+
+def strip_html(raw_html: str) -> str:
+    """Returns the visible text of an HTML page."""
+    text = _SCRIPT_PATTERN.sub(" ", raw_html)
+    text = _TAG_PATTERN.sub(" ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
 def extract_text_epub(file_path: str) -> str:
@@ -241,7 +253,7 @@ def extract_text_epub(file_path: str) -> str:
                 opf_dir = str(Path(opf_path).parent)
                 if opf_dir == ".":
                     opf_dir = ""
-                opf_root = ET.fromstring(zf.read(opf_path))
+                opf_root = ET.fromstring(_read_part(zf, opf_path))
 
                 meta_parts: List[str] = []
                 manifest_map: Dict[str, str] = {}
@@ -282,8 +294,8 @@ def extract_text_epub(file_path: str) -> str:
                 ]
 
             for ch_idx, ch_file in enumerate(chapter_files, start=1):
-                raw_bytes = zf.read(ch_file)
-                ch_text = _strip_html_to_text(raw_bytes.decode("utf-8", errors="ignore"))
+                raw_bytes = _read_part(zf, ch_file)
+                ch_text = strip_html(decode_text(raw_bytes))
                 if ch_text:
                     sections.append(f"[Chapter {ch_idx}] {ch_text}")
 
@@ -293,24 +305,49 @@ def extract_text_epub(file_path: str) -> str:
     return "\n\n".join(sections)
 
 
+class _TextCollector:
+    """Collects the text between XML tags without keeping the document in memory."""
+
+    def __init__(self):
+        self.pieces: List[str] = []
+        self._current: List[str] = []
+
+    def start(self, _tag, _attributes):
+        self._finish_piece()
+
+    def end(self, _tag):
+        self._finish_piece()
+
+    def data(self, text):
+        self._current.append(text)
+
+    def close(self):
+        self._finish_piece()
+
+    def _finish_piece(self):
+        piece = "".join(self._current).strip()
+        if piece:
+            self.pieces.append(piece)
+        self._current = []
+
+
 def extract_text_odf(file_path: str) -> str:
     """
     Extracts text from OpenDocument files (.odt, .ods, .odp) via `content.xml`.
     """
-    parts: List[str] = []
+    collector = _TextCollector()
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            for target in ("meta.xml", "content.xml"):
-                if target in zf.namelist():
-                    root = ET.fromstring(zf.read(target))
-                    for elem in root.iter():
-                        if elem.text and elem.text.strip():
-                            parts.append(elem.text.strip())
-                        if elem.tail and elem.tail.strip():
-                            parts.append(elem.tail.strip())
+            for name in ("meta.xml", "content.xml"):
+                if name in zf.namelist():
+                    parser = ET.XMLParser(target=collector)
+                    with _open_part(zf, name) as part:
+                        while chunk := part.read(1024 * 1024):
+                            parser.feed(chunk)
+                    parser.close()
     except Exception as e:
         logger.error(f"Error extracting ODF {file_path}: {e}")
-    return " ".join(parts)
+    return " ".join(collector.pieces)
 
 
 # Image metadata is instant to read; OCR takes seconds per image, so the indexer
@@ -323,6 +360,7 @@ OCR_MAX_SIDE = 2000             # the OCR engine shrinks images whose long side 
 TILE_ASPECT_RATIO = 2.5         # long, narrow images above OCR_MAX_SIDE are read in tiles
 MAX_OCR_TILES = 12
 SIDECAR_MAX_BYTES = 1_000_000
+MAX_SUBTITLE_BYTES = 10_000_000
 
 _rapidocr_engine = None
 _rapidocr_failed = False
@@ -446,7 +484,7 @@ def _read_sidecar_caption(file_path: str) -> str:
             continue
         try:
             with open(sidecar, "rb") as f:
-                text = f.read(SIDECAR_MAX_BYTES).decode("utf-8", errors="ignore").strip()
+                text = decode_text(f.read(SIDECAR_MAX_BYTES)).strip()
             if text:
                 return text
         except OSError:
@@ -537,8 +575,10 @@ def _recognize_with_tesseract(image) -> List[str]:
         image.save(image_path)
         proc = subprocess.run(
             [tesseract_bin, image_path, "stdout", "-l", "eng", "--oem", "1"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="ignore",
             timeout=60,
             check=False,
         )
@@ -766,7 +806,7 @@ def parse_subtitle_text(raw_content: str) -> str:
     def flush_cue():
         if current_lines:
             text_joined = " ".join(current_lines)
-            text_clean = re.sub(r"<[^>]+>", "", text_joined).strip()
+            text_clean = _TAG_PATTERN.sub("", text_joined).strip()
             if text_clean:
                 if current_ts:
                     entries.append(f"{current_ts} {text_clean}")
@@ -799,6 +839,11 @@ def parse_subtitle_text(raw_content: str) -> str:
         flush_cue()
 
     return "\n".join(entries)
+
+
+def read_subtitle_file(file_path: str) -> str:
+    with open(file_path, "rb") as f:
+        return parse_subtitle_text(decode_text(f.read(MAX_SUBTITLE_BYTES)))
 
 
 def find_and_parse_sidecar_subtitles(media_path: str) -> str:
@@ -835,8 +880,7 @@ def find_and_parse_sidecar_subtitles(media_path: str) -> str:
     parsed_chunks: List[str] = []
     for cand in candidates:
         try:
-            raw = cand.read_text(encoding="utf-8", errors="ignore")
-            parsed = parse_subtitle_text(raw)
+            parsed = read_subtitle_file(str(cand))
             if parsed:
                 parsed_chunks.append(parsed)
         except OSError:
@@ -1099,12 +1143,9 @@ ASR_BATCH_SIZE = 1
 SHORT_CHUNK_LANGUAGES = {"hi", "ur"}
 SHORT_CHUNK_SECONDS = 15
 
-# The xet download path stalled forever at 0 bytes on a real install.
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-
 _whisper_pipeline = None
 _whisper_model_name = ""
-_asr_model_failed = False
+_asr_model_problem = ""  # why the speech model could not be loaded, for the user
 # Held while a speech model loads or transcribes, so only one does at a time.
 _asr_lock = threading.Lock()
 
@@ -1123,8 +1164,20 @@ def is_asr_installed() -> bool:
     return fast_speech.is_installed()
 
 
-def asr_model_failed() -> bool:
-    return _asr_model_failed
+def asr_model_problem() -> str:
+    """Returns why speech search could not start, or "" if it did."""
+    return _asr_model_problem
+
+
+def _note_asr_model_problem(error: Exception) -> None:
+    global _asr_model_problem
+    logger.warning(f"The speech model could not be loaded, audio is not transcribed: {error}", exc_info=True)
+    if getattr(error, "errno", None) == errno.ENOSPC:
+        _asr_model_problem = "There is not enough disk space for the speech model."
+    elif isinstance(error, MemoryError):
+        _asr_model_problem = "There is not enough free memory for the speech model."
+    else:
+        _asr_model_problem = "The speech model could not be downloaded or started. Check your connection."
 
 
 def get_asr_engine_id() -> str:
@@ -1134,7 +1187,7 @@ def get_asr_engine_id() -> str:
     if _custom_asr_backend is not None:
         return "custom"
     settings = load_config()
-    if _asr_model_failed or not settings["ASR_ENABLED"]:
+    if _asr_model_problem or not settings["ASR_ENABLED"]:
         return ""
 
     if settings["ASR_MODEL"] == FAST_SPEECH:
@@ -1151,45 +1204,36 @@ def get_asr_engine_id() -> str:
 
 def retry_failed_asr_model() -> None:
     """Lets the next load try again, so a failed download does not last until a restart."""
-    global _asr_model_failed
-    _asr_model_failed = False
+    global _asr_model_problem
+    _asr_model_problem = ""
 
 
 def _get_whisper_pipeline(model_name: str):
     """Loads the shared model on first use. Call with _asr_lock held."""
-    global _whisper_pipeline, _whisper_model_name, _asr_model_failed
-    if _asr_model_failed:
+    global _whisper_pipeline, _whisper_model_name
+    if _asr_model_problem:
         return None
     if _whisper_pipeline is None or _whisper_model_name != model_name:
         try:
             fast_speech.unload()
-            from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
+            from faster_whisper import BatchedInferencePipeline  # type: ignore
 
-            # One thread per physical core; hyper-threads add little to this workload.
-            model = WhisperModel(
-                model_name,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=max(1, (os.cpu_count() or 2) // 2),
-            )
-            _whisper_pipeline = BatchedInferencePipeline(model=model)
+            _whisper_pipeline = BatchedInferencePipeline(model=load_whisper(model_name))
             _whisper_model_name = model_name
         except Exception as e:
             _whisper_pipeline = None
-            _asr_model_failed = True
-            logger.warning(f"Speech model {model_name} could not be loaded, audio is not transcribed: {e}")
+            _note_asr_model_problem(e)
     return _whisper_pipeline
 
 
 def _prepare_fast_speech(language: str) -> None:
     """Loads the fast speech models. Call with _asr_lock held."""
-    global _whisper_pipeline, _asr_model_failed
+    global _whisper_pipeline
     _whisper_pipeline = None
     try:
         fast_speech.prepare(language)
     except Exception as e:
-        _asr_model_failed = True
-        logger.warning(f"The fast speech models could not be loaded, audio is not transcribed: {e}")
+        _note_asr_model_problem(e)
 
 
 def lower_thread_priority() -> None:
@@ -1226,32 +1270,27 @@ def prepare_asr_model(should_cancel: Optional[Callable[[], bool]] = None) -> boo
         if should_cancel is not None and should_cancel():
             return False
         loader.join(0.2)
-    return not _asr_model_failed
-
-
-def _has_audio_track(file_path: str) -> bool:
-    import av  # type: ignore
-
-    with av.open(file_path) as container:
-        return bool(container.streams.audio)
+    return not _asr_model_problem
 
 
 def _build_transcript(
-    segments: Iterable,
-    duration: float,
+    file_path: str,
+    transcribe_part: Callable[..., Iterable],
     should_cancel: Optional[Callable[[], bool]],
     on_progress: Optional[Callable[[float], None]],
 ) -> Optional[str]:
-    """Joins segments into "[MM:SS] text" lines. Returns None if cancelled."""
+    """Transcribes a recording part by part into "[MM:SS] text" lines. Returns None if cancelled."""
     lines = []
-    for segment in segments:
-        if should_cancel is not None and should_cancel():
-            return None
-        text = segment.text.strip()
-        if text:
-            lines.append(f"{format_timestamp(segment.start)} {text}")
-        if on_progress is not None and duration:
-            on_progress(min(1.0, segment.end / duration))
+    duration = get_duration(file_path)
+    for part in read_parts(file_path):
+        for segment in transcribe_part(part.samples):
+            if should_cancel is not None and should_cancel():
+                return None
+            text = segment.text.strip()
+            if text:
+                lines.append(f"{format_timestamp(part.start_seconds + segment.start)} {text}")
+            if on_progress is not None and duration:
+                on_progress(min(1.0, (part.start_seconds + segment.end) / duration))
     return "\n".join(lines)
 
 
@@ -1261,14 +1300,10 @@ def _transcribe_with_fast_speech(
     on_progress: Optional[Callable[[float], None]],
 ) -> Optional[str]:
     with _asr_lock:
-        from faster_whisper import decode_audio  # type: ignore
-
-        if not _has_audio_track(file_path):
-            return ""
-        audio = decode_audio(file_path, sampling_rate=fast_speech.SAMPLE_RATE)
-        segments = fast_speech.transcribe(audio, load_config()["ASR_LANGUAGE"])
-        duration = len(audio) / fast_speech.SAMPLE_RATE
-        return _build_transcript(segments, duration, should_cancel, on_progress)
+        language = load_config()["ASR_LANGUAGE"]
+        return _build_transcript(
+            file_path, lambda samples: fast_speech.transcribe(samples, language), should_cancel, on_progress
+        )
 
 
 def _transcribe_with_whisper(
@@ -1282,21 +1317,20 @@ def _transcribe_with_whisper(
         if pipeline is None:
             return None
 
-        from faster_whisper import decode_audio  # type: ignore
+        def transcribe_part(samples) -> Iterable:
+            language = (
+                settings["ASR_LANGUAGE"] or pipeline.model.detect_language(samples, vad_filter=True)[0]
+            )
+            # Silence and music are skipped by the built-in voice activity filter.
+            segments, _info = pipeline.transcribe(
+                samples,
+                batch_size=ASR_BATCH_SIZE,
+                language=language,
+                chunk_length=SHORT_CHUNK_SECONDS if language in SHORT_CHUNK_LANGUAGES else None,
+            )
+            return segments
 
-        # The decoder raises an error on a video without a sound track.
-        if not _has_audio_track(file_path):
-            return ""
-        audio = decode_audio(file_path)
-        language = settings["ASR_LANGUAGE"] or pipeline.model.detect_language(audio, vad_filter=True)[0]
-        # Silence and music are skipped by the built-in voice activity filter.
-        segments, info = pipeline.transcribe(
-            audio,
-            batch_size=ASR_BATCH_SIZE,
-            language=language,
-            chunk_length=SHORT_CHUNK_SECONDS if language in SHORT_CHUNK_LANGUAGES else None,
-        )
-        return _build_transcript(segments, info.duration, should_cancel, on_progress)
+        return _build_transcript(file_path, transcribe_part, should_cancel, on_progress)
 
 
 def run_audio_asr(
@@ -1304,7 +1338,7 @@ def run_audio_asr(
     should_cancel: Optional[Callable[[], bool]] = None,
     on_progress: Optional[Callable[[float], None]] = None,
 ) -> Optional[str]:
-    """Transcribes speech as "[MM:SS] text" lines; "" means the file holds no speech.
+    """Transcribes speech as "[MM:SS] text" lines; "" means the file holds no speech or is damaged.
     Returns None when it failed or `should_cancel` stopped it, so it is retried later.
     """
     if _custom_asr_backend is not None:
@@ -1323,7 +1357,7 @@ def run_audio_asr(
         return transcribe(file_path, should_cancel, on_progress)
     except Exception as e:
         logger.warning(f"Could not transcribe {file_path}: {e}")
-        return None
+        return "" if is_damaged_file(e) else None
 
 
 def extract_text_audio(file_path: str, include_asr: bool = True) -> str:
@@ -1384,8 +1418,10 @@ def extract_text_video(file_path: str, include_asr: bool = True) -> str:
         try:
             proc = subprocess.run(
                 [ffmpeg_bin, "-v", "quiet", "-i", str(file_path), "-map", "0:s:0", "-f", "srt", "-"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="ignore",
                 timeout=15,
                 check=False,
             )

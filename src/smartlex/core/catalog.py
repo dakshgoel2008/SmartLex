@@ -2,11 +2,31 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import time
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+
+from smartlex.core.files import is_online_only
+from smartlex.core.logger import setup_logger
+
+logger = setup_logger(__name__)
+
+# Reading every movie completely would take hours on a slow disk, so files above
+# this size are recognised by their size and a few samples.
+LARGE_FILE_BYTES = 64 * 1024 * 1024
+HASH_SAMPLES = 8
+HASH_SAMPLE_BYTES = 1024 * 1024
+
+# Raise this when files that did not change must be read again after an update.
+READER_VERSION = 1
+
+
+def is_damage(error: Exception) -> bool:
+    """True if the catalog file itself is broken, and not just busy or out of disk space."""
+    return isinstance(error, sqlite3.DatabaseError) and not isinstance(error, sqlite3.OperationalError)
 
 
 class CatalogDB:
@@ -14,6 +34,18 @@ class CatalogDB:
 
     def __init__(self, db_path: str = "smartlex_catalog.db"):
         self.db_path = str(db_path)
+        try:
+            self._init_db()
+        except sqlite3.DatabaseError as e:
+            if not is_damage(e):
+                raise
+            self.start_over()
+
+    def start_over(self) -> None:
+        """Replaces a damaged catalog with an empty one; the next sync fills it again."""
+        logger.warning("The catalog is damaged. It is rebuilt from your files.")
+        for suffix in ("", "-wal", "-shm"):
+            Path(self.db_path + suffix).unlink(missing_ok=True)
         self._init_db()
 
     @contextmanager
@@ -66,24 +98,38 @@ class CatalogDB:
                 )
                 """
             )
+            # Files being read right now. Rows left from an earlier run point to what crashed it.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS being_read (path TEXT PRIMARY KEY, attempts INTEGER NOT NULL)"
+            )
 
     @staticmethod
     def stat_file(path: str) -> Optional[Tuple[int, int]]:
-        """Returns (mtime_ns, file_size) for a file, or None if inaccessible."""
+        """Returns (mtime_ns, file_size), or None if it is inaccessible or not a regular file."""
         try:
             st = os.stat(path)
-            return st.st_mtime_ns, st.st_size
         except OSError:
             return None
+        # Reading a pipe or device could wait forever.
+        return (st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else None
 
     @staticmethod
     def compute_file_hash(path: str) -> str:
-        """Computes a fast 16-byte BLAKE2b digest of a file's contents."""
+        """Returns a fast 16-byte BLAKE2b digest, or "" if the file cannot be read now."""
+        if is_online_only(path):
+            return ""
         hasher = hashlib.blake2b(digest_size=16)
         try:
             with open(path, "rb") as f:
-                while chunk := f.read(65536):
-                    hasher.update(chunk)
+                size = os.fstat(f.fileno()).st_size
+                if size > LARGE_FILE_BYTES:
+                    hasher.update(str(size).encode())
+                    for i in range(HASH_SAMPLES):
+                        f.seek((size - HASH_SAMPLE_BYTES) * i // (HASH_SAMPLES - 1))
+                        hasher.update(f.read(HASH_SAMPLE_BYTES))
+                else:
+                    while chunk := f.read(65536):
+                        hasher.update(chunk)
             return hasher.hexdigest()
         except OSError:
             return ""
@@ -95,6 +141,37 @@ class CatalogDB:
                 "SELECT path, mtime_ns, file_size, content_hash FROM documents"
             )
             return {row[0]: (row[1], row[2], row[3]) for row in cursor.fetchall()}
+
+    def get_paths_below(self, folders: Iterable[str]) -> List[str]:
+        """Returns all cataloged files inside the given folders and their subfolders."""
+        paths: List[str] = []
+        with self._connect() as conn:
+            for folder in folders:
+                # The index on `path` finds this range at once, also among many files.
+                start = folder.rstrip(os.sep) + os.sep
+                end = start[:-1] + chr(ord(os.sep) + 1)
+                rows = conn.execute("SELECT path FROM documents WHERE path > ? AND path < ?", (start, end))
+                paths.extend(row[0] for row in rows)
+        return paths
+
+    def get_file_state(self, path: str) -> Optional[Tuple[int, int]]:
+        """Returns the (mtime_ns, file_size) a file had when it was last read, or None."""
+        with self._connect() as conn:
+            return conn.execute("SELECT mtime_ns, file_size FROM documents WHERE path = ?", (path,)).fetchone()
+
+    def read_again_after_update(self, was_misread: Callable[[str, bool], bool]) -> None:
+        """Makes the next sync read files again that an older version of SmartLex misread.
+        `was_misread` gets the path and whether no text was found in the file.
+        """
+        with self._connect() as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= READER_VERSION:
+                return
+            rows = conn.execute("SELECT path, COALESCE(LENGTH(compressed_text), 0) = 0 FROM documents").fetchall()
+            conn.executemany(
+                "UPDATE documents SET mtime_ns = 0 WHERE path = ?",
+                [(path,) for path, is_empty in rows if was_misread(path, is_empty)],
+            )
+            conn.execute(f"PRAGMA user_version = {READER_VERSION}")
 
     def plan_incremental_sync(
         self, current_paths: Iterable[str]
@@ -276,19 +353,20 @@ class CatalogDB:
             ).fetchone()
         return self._decompress(row[0]) if row else ""
 
-    def iter_all_documents(self) -> Iterable[Tuple[str, int, int, str]]:
-        """Yields (path, mtime_ns, file_size, plain_text) for all stored documents."""
+    def iter_documents(self, paths: List[str]) -> Iterator[Tuple[str, int, int, str]]:
+        """Yields (path, mtime_ns, file_size, plain_text) for the given files."""
         with self._connect() as conn:
-            cursor = conn.execute(
-                "SELECT path, mtime_ns, file_size, compressed_text FROM documents"
-            )
-            for path, mtime_ns, file_size, blob in cursor:
-                yield path, mtime_ns, file_size, self._decompress(blob)
+            for path in paths:
+                row = conn.execute(
+                    "SELECT mtime_ns, file_size, compressed_text FROM documents WHERE path = ?", (path,)
+                ).fetchone()
+                if row is not None:
+                    yield path, row[0], row[1], self._decompress(row[2])
 
     def iter_documents_updated_after(
         self, timestamp: float
     ) -> Iterable[Tuple[str, int, int, str]]:
-        """Like `iter_all_documents`, limited to rows written after `timestamp`."""
+        """Like `iter_documents`, for all files saved after `timestamp`."""
         with self._connect() as conn:
             cursor = conn.execute(
                 "SELECT path, mtime_ns, file_size, compressed_text FROM documents "
@@ -297,6 +375,35 @@ class CatalogDB:
             )
             for path, mtime_ns, file_size, blob in cursor.fetchall():
                 yield path, mtime_ns, file_size, self._decompress(blob)
+
+    @contextmanager
+    def reading(self, paths: List[str]) -> Iterator[None]:
+        """Notes that these files are being read, until the block ends. If one of them crashes
+        the app, the note stays and the next start can be careful with them.
+        """
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO being_read VALUES (?, 1) "
+                "ON CONFLICT(path) DO UPDATE SET attempts = attempts + 1",
+                [(path,) for path in paths],
+            )
+        try:
+            yield
+        finally:
+            self.forget_interrupted_reads(paths)
+
+    def get_interrupted_reads(self) -> Dict[str, int]:
+        """Returns {path: attempts} for files that were being read when the app crashed."""
+        with self._connect() as conn:
+            return dict(conn.execute("SELECT path, attempts FROM being_read").fetchall())
+
+    def forget_interrupted_reads(self, paths: Optional[List[str]] = None) -> None:
+        """Forgets the given files, or all of them."""
+        with self._connect() as conn:
+            if paths is None:
+                conn.execute("DELETE FROM being_read")
+            else:
+                conn.executemany("DELETE FROM being_read WHERE path = ?", [(path,) for path in paths])
 
     def get_ocr_engines(self) -> Dict[str, str]:
         """Returns {path: ocr_engine} for every cataloged file."""

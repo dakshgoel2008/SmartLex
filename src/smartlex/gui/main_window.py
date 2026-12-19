@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import time
 from pathlib import Path
 
@@ -19,10 +20,12 @@ from PyQt5.QtWidgets import (
 from smartlex.core.config import load_config
 from smartlex.core.index_manager import generate_autocomplete
 from smartlex.core.logger import setup_logger
-from smartlex.core.media_extractors import asr_model_failed
+from smartlex.core.media_extractors import asr_model_problem
 from smartlex.core.native_engine import SmartLexEngine
 from smartlex.core.scanner import get_available_drives
 from smartlex.core.watcher import RealTimeFileWatcher
+from smartlex.gui.data_removal import ask_to_remove, start_removal
+from smartlex.gui.error_handling import describe_error
 from smartlex.gui.file_actions import (
     find_media_player,
     open_file_with_default_app,
@@ -32,6 +35,7 @@ from smartlex.gui.file_actions import (
 from smartlex.gui.header import Header
 from smartlex.gui.home_page import HomePage
 from smartlex.gui.icons import LOGO_FILE
+from smartlex.gui.missing_files import MissingFileFinder
 from smartlex.gui.preview_panel import PreviewPanel
 from smartlex.gui.recent_searches import clear_recent_searches, load_recent_searches, remember_search
 from smartlex.gui.result_formatting import build_search_query
@@ -52,6 +56,9 @@ SHUTDOWN_POLL_MS = 100
 SEARCH_DELAY_MS = 120
 PREVIEW_DELAY_MS = 60
 
+# Pasting a whole page would otherwise freeze the window while every word is looked up.
+MAX_QUERY_LENGTH = 300
+
 
 def _ranking(results):
     return [(result["path"], result["score"]) for result in results]
@@ -61,6 +68,7 @@ class MyWidget(QWidget):
     """The SmartLex window: search page, settings page and the status bar below them."""
 
     watcher_updated_signal = pyqtSignal()
+    closing = pyqtSignal()
 
     def __init__(self, autocomplete_words, engine, start_sync_immediately=False):
         super().__init__()
@@ -77,6 +85,9 @@ class MyWidget(QWidget):
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.timeout.connect(self._update_preview)
+
+        self._missing_files = MissingFileFinder(self)
+        self._missing_files.found_late.connect(self._on_files_missing)
 
         apply_theme(load_config()["APPEARANCE"])
         self._build_ui()
@@ -105,6 +116,7 @@ class MyWidget(QWidget):
         self.header.settings_button.clicked.connect(self.show_settings)
         self.filter_bar = self.header.filter_bar
         self.search_input = self.header.search_box.input
+        self.search_input.setMaxLength(MAX_QUERY_LENGTH)
         self.search_input.textChanged.connect(lambda _text: self.search_timer.start(SEARCH_DELAY_MS))
 
         self.home_page = HomePage()
@@ -130,6 +142,7 @@ class MyWidget(QWidget):
         self.settings_page.close_requested.connect(self._close_settings)
         self.settings_page.speech_changed.connect(self._on_speech_changed)
         self.settings_page.appearance_changed.connect(self._on_appearance_changed)
+        self.settings_page.removal_requested.connect(self._remove_data)
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self.search_page)
@@ -224,6 +237,7 @@ class MyWidget(QWidget):
             watch_roots=get_available_drives(),
             supported_extensions=load_config()["SUPPORTED_FORMATS"],
             on_index_updated=lambda _engine: self.watcher_updated_signal.emit(),
+            is_syncing=lambda: self.indexing_thread is not None and self.indexing_thread.isRunning(),
         )
         self.file_watcher.start()
 
@@ -233,6 +247,7 @@ class MyWidget(QWidget):
     def closeEvent(self, event):
         if not self._closing:
             self._closing = True
+            self.closing.emit()
             self._shutdown_deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
             self.search_timer.stop()
             self._preview_timer.stop()
@@ -264,7 +279,22 @@ class MyWidget(QWidget):
             # A speech or OCR step cannot be interrupted. Exiting mid-step is safe: saved
             # files are replaced in one step and finished work is already in the catalog.
             logger.info("Exiting while background work finishes its current step.")
+            self._forget_interrupted_reads()
             os._exit(0)
+
+    def _forget_interrupted_reads(self):
+        # The files being read now did not crash the app; the user closed it.
+        try:
+            self.engine.catalog.forget_interrupted_reads()
+        except sqlite3.Error as e:
+            logger.warning(f"Could not update the catalog while closing: {e}")
+
+    def bring_to_front(self):
+        """Called when SmartLex is started again while this window is open."""
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def trigger_incremental_sync(self):
         if self._closing:
@@ -286,10 +316,8 @@ class MyWidget(QWidget):
 
     def _on_sync_finished(self, engine, words):
         self.update_index(engine, words)
-        if asr_model_failed():
-            self.status_bar.show_problem(
-                "Speech search could not start. Check your connection, then press Check for new files."
-            )
+        if asr_model_problem():
+            self.status_bar.show_problem(f"{asr_model_problem()} Then press Check for new files.")
 
     def _on_indexing_thread_stopped(self):
         self.status_bar.show_ready(len(self.engine))
@@ -318,7 +346,7 @@ class MyWidget(QWidget):
 
         started = time.perf_counter()
         try:
-            results = self.engine.search_detailed(query, with_snippets=False)
+            results = self._without_missing_files(self.engine.search_detailed(query, with_snippets=False))
             # A background update that changed nothing here must not disturb what the user is reading.
             showing_results = self.body.currentWidget() is self.results_page
             if keep_position and showing_results and _ranking(results) == _ranking(self.result_list.results):
@@ -332,6 +360,18 @@ class MyWidget(QWidget):
             self.status_bar.show_problem(f"This search did not work: {e}")
             return
         logger.info(f"'{query}': {len(results)} results in {(time.perf_counter() - started) * 1000:.0f} ms")
+
+    def _without_missing_files(self, results):
+        missing = set(self._missing_files.find([result["path"] for result in results]))
+        if not missing:
+            return results
+        self._on_files_missing(missing)
+        return [result for result in results if result["path"] not in missing]
+
+    def _on_files_missing(self, paths):
+        """The watcher takes them out of the index, which then refreshes the results."""
+        if self.file_watcher is not None:
+            self.file_watcher.notify_missing(paths)
 
     def _show_home(self):
         self.result_list.clear()
@@ -378,7 +418,11 @@ class MyWidget(QWidget):
             self.setUpdatesEnabled(True)
 
     def _snippet_for(self, result):
-        return self.engine.catalog.generate_snippet(result["path"], result.get("matched_words", []))
+        try:
+            return self.engine.catalog.generate_snippet(result["path"], result.get("matched_words", []))
+        except sqlite3.Error as e:
+            logger.error(f"No snippet for {result['path']}: {e}")
+            return ""
 
     def _update_preview(self):
         result = self.result_list.selected_result()
@@ -431,6 +475,17 @@ class MyWidget(QWidget):
         apply_theme(appearance)
         if self.body.currentWidget() is self.results_page:
             self._show_results(self.result_list.results, keep_position=True)
+
+    def _remove_data(self):
+        with_models = ask_to_remove(self)
+        if with_models is None:
+            return
+        try:
+            start_removal(with_models)
+        except OSError as e:
+            QMessageBox.warning(self, "Nothing was removed", describe_error(e))
+            return
+        self.close()
 
     # Keyboard
 
@@ -508,6 +563,7 @@ class MyWidget(QWidget):
             QMessageBox.warning(
                 self, "File not found", f"This file was moved or deleted:\n{file_path}"
             )
+            self._on_files_missing([file_path])
             return
         try:
             action()

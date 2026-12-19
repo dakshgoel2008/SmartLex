@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -154,6 +155,8 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
     def test_long_results_are_built_in_portions(self):
         records = [(str(self.root / f"file{i}.txt"), 1, 1, f"hash{i}", "shared words") for i in range(50)]
+        for path, *_ in records:
+            Path(path).touch()
         self.engine.add_documents_batch(records)
         self._search("shared")
         result_list = self.window.result_list
@@ -176,10 +179,46 @@ class TestPhase4SearchWindow(unittest.TestCase):
             self.window.update_index(self.engine, [])
         rebuild.assert_not_called()
 
+        (self.root / "new.txt").touch()
         self.engine.add_or_update_document(str(self.root / "new.txt"), "revenue revenue revenue")
         self.window.update_index(self.engine, [])
         self.assertEqual(self.window.result_list.count(), 3)
         self.assertEqual(self.window.result_list.selected_file_path(), selected)
+
+    def test_missing_files_are_not_shown_and_leave_the_index(self):
+        ghost = str(self.root / "ghost.txt")
+        self.engine.add_or_update_document(ghost, "revenue")
+        self._search("revenue")
+        self.assertEqual(len(self._result_paths()), 2)
+        self.assertNotIn(ghost, self._result_paths())
+
+        for _ in range(250):
+            if ghost not in self.engine:
+                break
+            QTest.qWait(20)
+        self.assertNotIn(ghost, self.engine)
+
+    def test_slow_drive_does_not_hold_up_the_search(self):
+        from smartlex.gui.missing_files import MissingFileFinder
+
+        drive_answers = threading.Event()
+
+        def slow_check(_path):
+            drive_answers.wait(10)
+            return True
+
+        finder = MissingFileFinder()
+        late = []
+        finder.found_late.connect(late.extend)
+        with mock.patch("smartlex.gui.missing_files.is_missing", side_effect=slow_check):
+            started = time.monotonic()
+            self.assertEqual(finder.find(["a.txt"]), [])
+            self.assertEqual(finder.find(["a.txt"]), [])
+            self.assertLess(time.monotonic() - started, 1)
+            drive_answers.set()
+            finder._thread.join(10)
+        QTest.qWait(20)
+        self.assertEqual(late, ["a.txt"])
 
     def test_preview_shows_the_selected_file(self):
         self._search("forecast")
@@ -396,6 +435,36 @@ class TestPhase4SearchWindow(unittest.TestCase):
         self.settings_page.language_control.buttons["en"].click()
         self.assertEqual(settings["ASR_LANGUAGE"], "en")
         self.window.trigger_incremental_sync.assert_called_once()
+
+    def test_removing_data_asks_first_and_then_closes_the_window(self):
+        button = self.window.settings_page.remove_button
+        with mock.patch("smartlex.gui.main_window.start_removal") as start:
+            with mock.patch("smartlex.gui.main_window.ask_to_remove", return_value=None):
+                button.click()
+            start.assert_not_called()
+            self.assertFalse(self.window._closing)
+
+            with mock.patch("smartlex.gui.main_window.ask_to_remove", return_value=False):
+                button.click()
+            start.assert_called_once_with(False)
+            self.assertTrue(self.window._closing)
+
+    def test_data_is_kept_while_a_window_is_open(self):
+        from smartlex.gui import data_removal
+        from smartlex.gui.single_instance import SingleInstance
+
+        open_window = SingleInstance(self.root)
+        self.assertTrue(open_window.is_first())
+        settings = {"APPEARANCE": "light", "INDEX_FILE": str(self.root / "test.slex")}
+        with mock.patch.object(data_removal, "load_config", return_value=settings), mock.patch.object(
+            data_removal, "delete_all"
+        ) as delete_all, mock.patch("smartlex.gui.single_instance.CLOSING_WAIT_MS", 50), mock.patch.object(
+            data_removal.QMessageBox, "warning"
+        ) as warning:
+            data_removal.remove_data(with_models=True)
+        delete_all.assert_not_called()
+        warning.assert_called_once()
+        open_window.stop_listening()
 
     def test_changing_speech_settings_restarts_a_running_sync(self):
         settings = self._patch_speech_settings(enabled=True)

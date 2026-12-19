@@ -19,6 +19,8 @@ from smartlex.gui.result_formatting import (
 from smartlex.gui.widgets import ElidedLabel, FileTile, IconButton, clear_layout, make_label, make_snippet_label
 
 PICTURE_SIZE = QSize(360, 240)
+# Larger images need several gigabytes of memory to open.
+MAX_PICTURE_PIXELS = 150_000_000
 
 
 class _PictureSignals(QObject):
@@ -42,7 +44,8 @@ class _PictureTask(QRunnable):
             full_size.width() > self._size.width() or full_size.height() > self._size.height()
         ):
             reader.setScaledSize(full_size.scaled(self._size, Qt.KeepAspectRatio))
-        image = reader.read()
+        too_large = full_size.width() * full_size.height() > MAX_PICTURE_PIXELS
+        image = QImage() if too_large else reader.read()
         try:
             self._signals.loaded.emit(self._path, image)
         except RuntimeError:

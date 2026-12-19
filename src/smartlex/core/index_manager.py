@@ -61,8 +61,10 @@ def load_index(
     # Automatic migration from legacy output.json if present
     json_path = Path(output_file)
     if json_path.exists() and json_path.suffix.lower() == ".json":
-        with open(json_path, "r", encoding="utf-8") as f:
-            legacy_dict = json.load(f)
+        try:
+            legacy_dict = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            legacy_dict = None
         if isinstance(legacy_dict, dict):
             for file_path, kws in legacy_dict.items():
                 text = " ".join(kws) if isinstance(kws, list) else str(kws)

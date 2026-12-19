@@ -1,18 +1,18 @@
 """Fast speech-to-text on the CPU for European languages and Hindi."""
 
 import importlib.util
-import os
 from functools import lru_cache
 from typing import Iterator, List, NamedTuple, Optional
 
 from smartlex.core.logger import setup_logger
+from smartlex.core.recording import SAMPLE_RATE
+from smartlex.core.speech_models import cpu_threads, load_from_hub, load_whisper
 
 logger = setup_logger(__name__)
 
 # Change this when the models change, so that recordings are transcribed again.
 ENGINE_ID = "fast-speech-1"
 
-SAMPLE_RATE = 16000
 MAX_SEGMENT_SECONDS = 20
 # Larger batches are no faster overall and need more memory.
 SEGMENTS_PER_BATCH = 2
@@ -41,6 +41,8 @@ HINDI_MODEL = SpeechModel(
     "8960b8611af5b8c375d442d52907360176410c8b",
 )
 LANGUAGE_DETECTOR = "tiny"
+# The repositories also hold larger versions that are not used.
+MODEL_FILES = ["*.json", "*.txt", "*.int8.onnx", "nemo*.onnx"]
 
 EUROPEAN_LANGUAGES = {
     "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it",
@@ -99,11 +101,6 @@ def _model_for(language: str) -> Optional[SpeechModel]:
     return None
 
 
-def _cpu_threads() -> int:
-    """One thread per physical core; hyper-threads make these models slower."""
-    return max(1, (os.cpu_count() or 2) // 2)
-
-
 def _load_recognizer(model: SpeechModel):
     """Returns the recognizer, replacing the previous one: each needs about 1 GB of memory."""
     global _recognizer, _recognizer_model
@@ -113,33 +110,29 @@ def _load_recognizer(model: SpeechModel):
 
     import onnx_asr  # type: ignore
     import onnxruntime
-    from huggingface_hub import snapshot_download  # type: ignore
 
-    folder = snapshot_download(
-        model.repo,
-        revision=model.revision,
-        allow_patterns=["*.json", "*.txt", "*.int8.onnx", "nemo*.onnx"],
-    )
     options = onnxruntime.SessionOptions()
-    options.intra_op_num_threads = _cpu_threads()
+    options.intra_op_num_threads = cpu_threads()
     # The arena keeps memory for the longest segment so far and never gives it back.
     options.enable_cpu_mem_arena = False
-    _recognizer = onnx_asr.load_model(
-        model.kind,
-        folder,
-        quantization="int8",
-        sess_options=options,
-        providers=["CPUExecutionProvider"],
-    )
+
+    def create(folder: str):
+        return onnx_asr.load_model(
+            model.kind,
+            folder,
+            quantization="int8",
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+
+    _recognizer = load_from_hub(model.repo, model.revision, MODEL_FILES, create)
     _recognizer_model = model
     return _recognizer
 
 
 @lru_cache(maxsize=1)
 def _load_language_detector():
-    from faster_whisper import WhisperModel  # type: ignore
-
-    return WhisperModel(LANGUAGE_DETECTOR, device="cpu", compute_type="int8", cpu_threads=_cpu_threads())
+    return load_whisper(LANGUAGE_DETECTOR)
 
 
 def _find_speech(audio) -> List[dict]:

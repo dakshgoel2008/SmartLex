@@ -4,6 +4,7 @@ import json
 from typing import List
 
 from smartlex.core.config import get_app_data_dir
+from smartlex.core.files import write_text_atomically
 
 MAX_RECENT = 5
 
@@ -36,6 +37,6 @@ def clear_recent_searches() -> None:
 
 def _save(searches: List[str]) -> None:
     try:
-        _recent_file().write_text(json.dumps(searches, ensure_ascii=False), encoding="utf-8")
+        write_text_atomically(_recent_file(), json.dumps(searches, ensure_ascii=False))
     except OSError:
         pass  # Losing this list is harmless
