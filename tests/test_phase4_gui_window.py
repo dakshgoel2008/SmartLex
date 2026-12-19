@@ -10,6 +10,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
+    from PyQt5 import sip
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
@@ -71,6 +72,8 @@ class TestPhase4SearchWindow(unittest.TestCase):
             if not self.window._background_work_running():
                 break
             QTest.qWait(20)
+        # Python might otherwise delete it while Qt restyles the next window, which crashes.
+        sip.delete(self.window)
         self.drives_patch.stop()
         self.recent_patch.stop()
         self.temp_dir.cleanup()
@@ -233,6 +236,7 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
         with mock.patch("smartlex.gui.preview_panel.find_media_player", return_value="vlc"):
             panel = PreviewPanel()
+            self.addCleanup(sip.delete, panel)
             played = []
             panel.play_requested.connect(lambda path, start: played.append((path, start)))
             panel.show_result(
