@@ -6,6 +6,10 @@ https://github.com/user-attachments/assets/2f66ee2a-84ef-4162-ab95-8493c5e7e0b9
 
 <!-- /video -->
 
+>### **Find any file by the words inside it.**
+> SmartLex searches inside your documents, photos, recordings and videos. It works offline, and your files never leave your computer.
+
+
 ## Install
 
 You need Python 3.10 to 3.14 and [pipx](https://pipx.pypa.io).
