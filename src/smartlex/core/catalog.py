@@ -363,14 +363,14 @@ class CatalogDB:
                 if row is not None:
                     yield path, row[0], row[1], self._decompress(row[2])
 
-    def iter_documents_updated_after(
+    def iter_documents_updated_since(
         self, timestamp: float
     ) -> Iterable[Tuple[str, int, int, str]]:
-        """Like `iter_documents`, for all files saved after `timestamp`."""
+        """Like `iter_documents`, for all files saved at `timestamp` or later."""
         with self._connect() as conn:
             cursor = conn.execute(
                 "SELECT path, mtime_ns, file_size, compressed_text FROM documents "
-                "WHERE updated_at > ?",
+                "WHERE updated_at >= ?",
                 (timestamp,),
             )
             for path, mtime_ns, file_size, blob in cursor.fetchall():

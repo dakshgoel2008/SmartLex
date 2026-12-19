@@ -27,6 +27,9 @@ COMPARE_PAUSE_FACTOR = 100
 # Many new files are read in portions, so that other changes do not have to wait for all of them.
 MAX_READ_SECONDS = 2
 
+# File times can lag behind the clock: by 2 seconds on USB sticks, by milliseconds elsewhere.
+FILE_TIME_MARGIN_NS = 2_000_000_000
+
 # A crashed observer is started again, after a pause that doubles if it keeps crashing.
 MIN_RESTART_SECONDS = 10
 MAX_RESTART_SECONDS = 600
@@ -41,6 +44,13 @@ except ImportError:
     FileSystemEventHandler = object
     Observer = None
     HAS_WATCHDOG = False
+
+
+def _path_below_root(path: str, root: str, real_root: str) -> str:
+    """macOS reports real paths, even if the watched folder is a link. The index uses the link."""
+    if path.startswith(real_root + os.sep) and not path.startswith(root.rstrip(os.sep) + os.sep):
+        return os.path.join(root, path[len(real_root) + 1 :])
+    return path
 
 
 class RealTimeFileWatcher:
@@ -390,37 +400,47 @@ class RealTimeFileWatcher:
             watcher_self = self
 
             class _Handler(FileSystemEventHandler):
+                def __init__(self, root: str):
+                    super().__init__()
+                    self.root = root
+                    self.real_root = os.path.realpath(root)
+
+                def index_path(self, path: str) -> str:
+                    return _path_below_root(path, self.root, self.real_root)
+
                 def on_created(self, event):
+                    path = self.index_path(event.src_path)
                     if event.is_directory:
-                        watcher_self.notify_folder_changed(event.src_path)
+                        watcher_self.notify_folder_changed(path)
                     else:
-                        watcher_self.notify_created_or_modified(event.src_path)
+                        watcher_self.notify_created_or_modified(path)
 
                 def on_modified(self, event):
                     if not event.is_directory:
-                        watcher_self.notify_created_or_modified(event.src_path)
+                        watcher_self.notify_created_or_modified(self.index_path(event.src_path))
 
                 def on_deleted(self, event):
+                    path = self.index_path(event.src_path)
                     # Windows reports a deleted folder as if it were a file.
-                    watcher_self.notify_folder_vanished(event.src_path)
+                    watcher_self.notify_folder_vanished(path)
                     if event.is_directory:
-                        watcher_self.notify_folder_changed(event.src_path)
+                        watcher_self.notify_folder_changed(path)
                     else:
-                        watcher_self.notify_deleted(event.src_path)
+                        watcher_self.notify_deleted(path)
 
                 def on_moved(self, event):
+                    old_path, new_path = self.index_path(event.src_path), self.index_path(event.dest_path)
                     if event.is_directory:
-                        watcher_self.notify_folder_vanished(event.src_path)
-                        watcher_self.notify_folder_changed(event.dest_path)
+                        watcher_self.notify_folder_vanished(old_path)
+                        watcher_self.notify_folder_changed(new_path)
                     else:
-                        watcher_self.notify_moved(event.src_path, event.dest_path)
+                        watcher_self.notify_moved(old_path, new_path)
 
             try:
                 observer = Observer()
-                handler = _Handler()
                 for root in self.watch_roots:
                     if os.path.isdir(root):
-                        observer.schedule(handler, root, recursive=True)
+                        observer.schedule(_Handler(root), root, recursive=True)
                 threads_before = set(threading.enumerate())
                 observer.start()
                 self._observer = observer
@@ -468,7 +488,7 @@ class RealTimeFileWatcher:
     def _catch_up(self, since_ns: int) -> None:
         """Picks up files saved while the observer was starting."""
         for path, mtime_ns, *_ in scan_directories(self.watch_roots, list(self.supported_extensions), 4):
-            if mtime_ns >= since_ns:
+            if mtime_ns >= since_ns - FILE_TIME_MARGIN_NS:
                 self.notify_created_or_modified(path)
 
     def _background_loop(self) -> None:

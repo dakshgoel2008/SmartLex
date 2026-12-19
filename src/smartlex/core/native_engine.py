@@ -223,8 +223,8 @@ class SmartLexEngine:
             Path(target).parent.mkdir(parents=True, exist_ok=True)
             if not self.native_index.save_binary(target):
                 return False
-            # load() applies catalog changes newer than the file, so it must not look newer
-            # than changes made while it was being written.
+            # load() applies catalog changes that are not older than the file, so it must not
+            # look newer than changes made while it was being written.
             os.utime(target, (started, started))
             return True
         except (OSError, RuntimeError) as e:
@@ -246,7 +246,7 @@ class SmartLexEngine:
             return False
 
         try:
-            for path, mtime_ns, file_size, text in self.catalog.iter_documents_updated_after(saved_at):
+            for path, mtime_ns, file_size, text in self.catalog.iter_documents_updated_since(saved_at):
                 if os.path.exists(path):
                     self.index_text(path, text, mtime_ns, file_size)
             self._drop_deleted_files()

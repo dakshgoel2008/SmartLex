@@ -114,6 +114,17 @@ class TestDamagedFiles(FaultTestCase):
         reloaded.load()
         self.assertEqual(reloaded.search_paths("cherry"), [late_note])
 
+    def test_change_made_in_the_same_clock_step_as_saving_is_not_lost(self):
+        # The Windows clock can stand still for 16 ms.
+        with mock.patch.object(time, "time", return_value=float(int(time.time()))):
+            self.assertTrue(self.engine.save())
+            late_note = self.write("late.txt", "cherry")
+            self.engine.add_or_update_document(late_note, "cherry")
+
+        reloaded = self.open_engine()
+        reloaded.load()
+        self.assertEqual(reloaded.search_paths("cherry"), [late_note])
+
     def test_unwritable_index_is_reported_and_not_raised(self):
         self.assertFalse(self.engine.save(str(self.note) + "/index.slex"))
 
@@ -417,6 +428,44 @@ class TestWatcherFaults(FaultTestCase):
             missed = self.write("missed.txt", "lychee")
             self.assertTrue(self.wait_until(lambda: self.watcher._observer not in (None, first_observer)))
             self.assertTrue(self.wait_until(lambda: self.engine.search_paths("lychee") == [missed]))
+
+    def test_file_time_slightly_behind_the_clock_is_caught_up(self):
+        note = self.write("note.txt", "kiwi")
+        self.watcher._catch_up(os.stat(note).st_mtime_ns + 20_000_000)
+        self.watcher.flush_ready_events(force=True)
+        self.assertEqual(self.engine.search_paths("kiwi"), [note])
+
+    @unittest.skipUnless(watcher_module.HAS_WATCHDOG, "needs watchdog")
+    def test_real_paths_below_a_watched_link_are_not_indexed_twice(self):
+        from watchdog.events import FileDeletedEvent, FileModifiedEvent, FileMovedEvent
+
+        link = self.root / "link"
+        try:
+            link.symlink_to(self.docs, target_is_directory=True)
+        except OSError:
+            self.skipTest("links are not allowed here")
+        watcher = RealTimeFileWatcher(self.engine, [str(link)], [".txt"])
+        with mock.patch.object(watcher_module, "Observer") as observer:
+            watcher._start_observer()
+        handler = observer.return_value.schedule.call_args.args[0]
+        real_docs = Path(os.path.realpath(self.docs))
+
+        def report(event):
+            handler.dispatch(event)
+            watcher.flush_ready_events(force=True)
+
+        self.write("old.txt", "kiwi")
+        report(FileModifiedEvent(str(real_docs / "old.txt")))
+        report(FileModifiedEvent(str(link / "old.txt")))
+        self.assertEqual(self.engine.search_paths("kiwi"), [str(link / "old.txt")])
+
+        (self.docs / "old.txt").rename(self.docs / "new.txt")
+        report(FileMovedEvent(str(real_docs / "old.txt"), str(real_docs / "new.txt")))
+        self.assertEqual(self.engine.search_paths("kiwi"), [str(link / "new.txt")])
+
+        (self.docs / "new.txt").unlink()
+        report(FileDeletedEvent(str(real_docs / "new.txt")))
+        self.assertEqual(self.engine.search_paths("kiwi"), [])
 
     def wait_until(self, condition, seconds: float = 15) -> bool:
         deadline = time.monotonic() + seconds
