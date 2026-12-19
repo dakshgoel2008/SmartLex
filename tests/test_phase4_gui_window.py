@@ -317,7 +317,10 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
         thread.isRunning.return_value = False
         with mock.patch.object(self.window, "close", wraps=self.window.close) as close:
-            QTest.qWait(500)
+            # The file watcher can take more than a second to stop on Windows.
+            deadline = time.monotonic() + 4
+            while not close.called and time.monotonic() < deadline:
+                QTest.qWait(20)
         close.assert_called()
         self.window.indexing_thread = None
 
