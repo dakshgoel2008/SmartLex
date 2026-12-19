@@ -9,7 +9,7 @@ authors = [
   { name = "Daksh Goel" },
 ]
 description = "A hybrid C++20 + Python desktop search engine with BM25F ranking and multimodal extraction"
-readme = "readme.md"
+dynamic = ["readme"]  # setup.py makes it from readme.md
 license = "LicenseRef-Proprietary"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"

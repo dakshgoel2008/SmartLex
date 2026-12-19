@@ -1,6 +1,8 @@
 import os
+import re
 import sys
 import sysconfig
+from pathlib import Path
 
 from setuptools import Extension, find_packages, setup
 
@@ -38,8 +40,26 @@ smartlex_core_ext = Extension(
     extra_compile_args=extra_compile_args,
 )
 
+
+def _pypi_readme():
+    """PyPI cannot play the demo video, so its page shows screenshots instead."""
+    images = "https://raw.githubusercontent.com/dakshgoel2008/SmartLex/main/images"
+    results = f"![SmartLex finding two words in code, notes, a spreadsheet and a photo]({images}/search_results.png)"
+    others = (
+        f"![Finding a receipt by the words printed on it]({images}/image_search.png)\n\n"
+        f"![Finding words spoken 23 seconds into a recording]({images}/speech_search.png)\n\n"
+    )
+    text = (Path(__file__).parent / "readme.md").read_text(encoding="utf-8")
+    text, videos = re.subn(r"<!-- video -->.*?<!-- /video -->", results, text, flags=re.DOTALL)
+    if videos != 1 or text.count("## Install\n") != 1:
+        raise SystemExit("readme.md needs its video markers and an Install heading")
+    return text.replace("## Install\n", others + "## Install\n")
+
+
 if __name__ == "__main__":
     setup(
+        long_description=_pypi_readme(),
+        long_description_content_type="text/markdown",
         package_dir={"": "src"},
         packages=find_packages(where="src"),
         ext_modules=[smartlex_core_ext],

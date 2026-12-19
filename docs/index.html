@@ -1,0 +1,1247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SmartLex desktop search</title>
+<meta name="claude:search" content="Landing page for SmartLex, a desktop search engine that finds files by the words inside them, including text in photos and words spoken in recordings. Visitors search sample papers on a highlighter-yellow desk, switch filters on to narrow the results, watch a photo being read, search a voice memo, compare the light and dark app, and copy install commands. Also: product website, homepage, demo.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="SmartLex finds your files by the words inside them: documents, spreadsheets, slides, code, and the text in photos and screenshots. It runs entirely on your computer.">
+<meta property="og:title" content="SmartLex: find the file by the words inside it">
+<meta property="og:description" content="Desktop search for Windows, macOS and Linux that reads inside your files, photos and screenshots. Nothing leaves your computer.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ffe02e'/%3E%3Ccircle cx='14' cy='14' r='7' fill='none' stroke='%2315140f' stroke-width='3.5'/%3E%3Cpath d='M19 19l7 7' stroke='%2315140f' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&family=JetBrains+Mono:wght@400;600&family=Kalam:wght@400;700&family=Source+Serif+4:wght@400;600&display=swap">
+<style>
+:root{
+  color-scheme:light dark;
+  --yellow:#ffe02e;--black:#15140f;
+  --bg:light-dark(#fff,#1b1a17);--ink:light-dark(#15140f,#f4f2e9);
+  --soft:light-dark(#f2f2ef,#26251f);--line:light-dark(#d9d8d2,#3d3b33);--mute:light-dark(#62605a,#aaa79b);
+  --sans:"Schibsted Grotesk",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;
+  --ease:cubic-bezier(.2,.8,.2,1);--spring:var(--ease);
+  --side:max(16px,5vw,50vw - 620px);--gap:32px;
+}
+@supports not (color:light-dark(#000,#fff)){:root{--bg:#fff;--ink:#15140f;--soft:#f2f2ef;--line:#d9d8d2;--mute:#62605a}}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:67px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 var(--sans);overflow-x:clip;-webkit-font-smoothing:antialiased}
+h1,h2,h3,h4,p,ul,ol,dl,dd,figure{margin:0;padding:0}
+ul,ol{list-style:none}
+a{color:inherit;text-underline-offset:4px}
+h1,h2{font-weight:800;line-height:1.03;letter-spacing:-.035em;text-wrap:balance;margin-left:-.03em}
+h1{font-size:clamp(38px,5.2vw,72px)}
+h2{font-size:clamp(34px,4.3vw,58px)}
+h3{font-size:clamp(24px,2.2vw,30px);font-weight:800;line-height:1.15;letter-spacing:-.025em}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+
+/* One 12-column grid for the whole page; most rows break at column 8 */
+.band{padding:clamp(64px,6.6vw,100px) var(--side)}
+.g{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:var(--gap)}
+.g>.l{grid-column:span 7}.g>.r{grid-column:span 5}.g>.half{grid-column:span 6}.g>.third{grid-column:span 4}.g>.quarter{grid-column:span 3}
+.head{display:grid;gap:18px;margin-bottom:clamp(36px,4vw,56px)}
+.lead{font-size:clamp(17px,1.4vw,19px);max-width:58ch;color:var(--mute);text-wrap:balance}
+.head .lead{max-width:66ch}
+:is(.quarter p,.cmds p,.mem .r){text-wrap:balance}
+.note{font-size:14px;color:var(--mute);margin-top:20px;max-width:90ch;text-wrap:balance}
+
+.wide{max-width:22ch;font-size:clamp(36px,5.4vw,76px);margin-bottom:clamp(40px,5vw,72px)}
+.hl{background:linear-gradient(var(--yellow),var(--yellow)) 0 0/100% 100% no-repeat;color:var(--black);border-radius:2px;padding:.04em .14em;margin-inline:-.04em;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background-size .9s var(--ease) var(--d,0s),color .3s var(--d,0s)}
+.wait .hl{background-size:0 100%;color:inherit}
+
+nav{position:sticky;top:0;z-index:9;background:var(--yellow);color:var(--black);padding:0 var(--side)}
+nav .in{display:flex;align-items:center;gap:28px;height:68px;font-weight:500;position:relative}
+nav a{text-decoration:none;display:flex;align-items:center;min-height:44px}
+.logo img{flex:none;display:block}
+.logo{font-weight:800;font-size:23px;letter-spacing:-.04em;margin-right:auto;gap:9px}
+#spot{position:absolute;left:0;bottom:15px;height:2.5px;width:100px;background:var(--black);transform-origin:left;transform:scaleX(0);transition:transform .6s var(--spring),opacity .3s}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 22px;border-radius:99px;background:var(--black);color:#fff;font-weight:700}
+.btn,.tabs button,.cmd button,#pause{transition:scale .35s var(--spring),background .2s,color .2s}
+:is(.btn,.tabs button,.cmd button,#pause):active{scale:.94}
+
+.hero{background:var(--yellow);color:var(--black);padding:clamp(20px,3vw,44px) var(--side) 0;overflow:clip}
+.hero .g{row-gap:18px;align-items:end}
+.hero h1 span{display:inline-block;overflow:clip;padding:.04em .04em .16em;margin:-.04em -.04em -.16em}
+.hero h1 b{display:inline-block;font-weight:inherit}
+.hero .r{font-size:clamp(17px,1.35vw,18px);text-wrap:balance}
+.bar{display:flex;align-items:center;gap:14px;background:#fff;color:#15140f;border-radius:16px;margin-top:clamp(22px,2.4vw,34px);padding:7px 10px 7px 20px;box-shadow:0 2px 0 #15140f,0 18px 40px -18px #6b5a0099;position:relative;z-index:3}
+.bar>svg{flex:none}
+.typed{position:relative;flex:1}
+.typed input,#mirror{font-size:clamp(19px,1.9vw,25px);font-weight:500;letter-spacing:-.015em;height:54px;line-height:54px}
+.typed input{display:block;width:100%;border:0;padding:0;background:none;outline:0}
+#mirror{position:absolute;left:0;top:0;color:transparent;white-space:pre;pointer-events:none}
+#mirror::after{content:"";position:absolute;left:100%;top:13px;bottom:13px;width:2.5px;margin-left:1px;background:#15140f;animation:blink 1.1s steps(1) infinite}
+.still #mirror{display:none}
+@keyframes blink{50%{opacity:0}}
+.bar:focus-within{outline:3px solid #15140f;outline-offset:3px}
+#pause{flex:none;min-height:44px;min-width:104px;border:0;border-radius:10px;background:#f2f2ef;font-size:15px;font-weight:500}
+.under{display:flex;flex-wrap:wrap;gap:4px 24px;justify-content:space-between;align-items:center;padding-top:12px;font-size:15px}
+.under b{font-size:17px}
+.tries{display:flex;flex-wrap:wrap;gap:0 20px}
+.tries button{border:0;background:linear-gradient(#15140f,#15140f) 0 32px/100% 1.5px no-repeat;padding:0;min-height:44px;font-weight:500;color:#15140f;transition:background-size .5s var(--ease)}
+@media(hover:hover){.tries button:hover{background-size:0 1.5px;background-position:100% 32px}}
+
+.desk{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:20px;padding:14px 0 44px}
+.tile{position:relative;display:grid;grid-template-rows:auto auto;will-change:transform}
+.tile .obj{height:252px}
+.tile figcaption{font-size:13px;font-weight:500;padding-top:9px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile .obj,.tile figcaption{transition:opacity .45s,translate .6s var(--spring),box-shadow .5s}
+.desk.found .tile:not(.hit) :is(.obj,figcaption){opacity:.36}
+.desk.found .hit .obj{translate:0 -4px;box-shadow:0 2px 2px #5a4b0038,0 22px 30px -12px #5a4b00a0}
+@media(hover:hover){.tile:hover .obj,.desk.found .hit:hover .obj{translate:0 -10px;opacity:1}}
+
+/* Sample papers, shared by the desk and the file view */
+.obj{position:relative;background:#fff;color:#24231e;font-size:13px;line-height:1.42;width:100%;overflow:hidden;border-radius:4px;padding:16px 15px;box-shadow:0 1px 1px #5a4b0038,0 10px 18px -10px #5a4b0070}
+.obj p+p{margin-top:7px}
+.obj h4{font-size:15px;line-height:1.2;margin-bottom:7px}
+.w{background:linear-gradient(var(--yellow),var(--yellow)) 0 0/0 100% no-repeat;border-radius:2px;transition:background-size .2s}
+.w.on{background-size:100% 100%;transition:background-size .55s var(--ease) calc(.3s + var(--n,0)*70ms)}
+.pdf{font-family:"Source Serif 4",Georgia,serif}
+.scan{background:#f1f0eb}
+.rec{font:13px/1.5 var(--mono);letter-spacing:-.05em;border-radius:0;clip-path:polygon(0 0,100% 0,100% 97.5%,95% 100%,90% 97.5%,85% 100%,80% 97.5%,75% 100%,70% 97.5%,65% 100%,60% 97.5%,55% 100%,50% 97.5%,45% 100%,40% 97.5%,35% 100%,30% 97.5%,25% 100%,20% 97.5%,15% 100%,10% 97.5%,5% 100%,0 97.5%)}
+.rec h4{font-size:14px;text-align:center;margin-bottom:2px}
+.rec .c{text-align:center;margin-bottom:12px}
+.rec div{display:flex;justify-content:space-between;gap:6px}
+.rec .t{border-top:1px dashed;margin:8px 0 12px;padding-top:6px;font-weight:600}
+.board{font:400 17px/1.35 Kalam,cursive;border:7px solid #b9b8b2;background:linear-gradient(160deg,#fff,#ecebe7);padding:12px 13px}
+.board b{font-size:20px;text-decoration:underline;text-decoration-thickness:2px;line-height:1.25}
+.code{background:#24231e;color:#f0eee4;font:13px/1.55 var(--mono);letter-spacing:-.05em;border-radius:8px}
+.code .w{transition:background-size .2s,color .2s}
+.code .w.on{color:#15140f;transition:background-size .55s var(--ease) calc(.3s + var(--n,0)*70ms),color .2s .4s}
+.code i{font-style:normal;opacity:.6}
+.code p{padding-left:1.1em;text-indent:-1.1em;overflow-wrap:anywhere}
+.term::before{content:"";display:block;width:8px;height:8px;border-radius:9px;background:#7d7a6c;box-shadow:14px 0 #7d7a6c,28px 0 #7d7a6c;margin-bottom:14px}
+.sheet{padding:18px 0 0;background:linear-gradient(#dddcd6 18px,#fff 0)}
+.sheet table{border-collapse:collapse;width:100%;font-size:13px;line-height:1.25;letter-spacing:-.04em}
+.sheet td{border:1px solid #dddcd6;border-left:0;padding:8px 6px;text-align:right;height:39px}
+.sheet td:last-child{border-right:0}
+.sheet td:first-child{text-align:left}
+.sheet tr:first-child td{font-weight:700;text-align:left;border-top:0;vertical-align:bottom}
+.slide{padding:0;background:#f6f5f1}
+.slide section{background:#24231e;color:#fff;padding:15px;height:54%;display:flex;flex-direction:column;justify-content:space-between}
+.slide h4{font-size:17px;letter-spacing:-.03em;margin:0}
+.slide section .w.on{color:#15140f}
+.slide>p{padding:12px 15px}
+.srt small{font:13px var(--mono);color:#6a685f;display:block;margin-bottom:1px}
+.srt p{margin-bottom:8px}
+.srt svg{display:block;width:100%;height:26px;margin-bottom:8px}
+.srt path{stroke:#24231e;stroke-width:3;stroke-linecap:round}
+
+.rows>*{border-top:1px solid var(--line);position:relative}
+.rows>:last-child{border-bottom:1px solid var(--line)}
+.labels{color:var(--mute);font-size:15px;padding-bottom:12px}
+.mem .g{align-items:baseline;row-gap:8px;padding:clamp(20px,2.1vw,28px) 0}
+.mem .a,.labels .a{grid-column:span 4}.mem .b,.labels .b{grid-column:span 3}.mem .r,.labels .r{grid-column:span 5}
+.mem strong{font-size:clamp(20px,1.8vw,24px);line-height:1.22;letter-spacing:-.02em;text-wrap:balance}
+.mem code{font:15px/1.4 var(--mono);color:var(--mute);overflow-wrap:anywhere}
+.mem .hl{white-space:nowrap}
+.mem .r{font-size:clamp(17px,1.4vw,19px);line-height:1.5}
+
+.ask{background:var(--soft)}
+.ask .g{row-gap:32px;align-items:center}
+.side h2{font-size:clamp(34px,3.7vw,50px);margin-bottom:16px}
+.qs{display:grid;gap:10px;margin-top:28px}
+.qs button{position:relative;isolation:isolate;display:grid;align-content:start;gap:3px;text-align:left;border:0;border-radius:12px;background:var(--bg);padding:13px 16px 14px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden;transition:scale .35s var(--spring),color .3s}
+.qs button::before{content:"";position:absolute;inset:0;background:var(--yellow);z-index:-1;transform:scaleX(0);transform-origin:left;transition:transform .5s var(--ease)}
+.qs button:active{scale:.97}
+.qs b{font:600 15px/1.4 var(--mono);letter-spacing:-.03em;overflow-wrap:anywhere}
+.qs span{font-size:14.5px;line-height:1.35;color:var(--mute);transition:color .3s}
+.qs [aria-pressed=true]{color:#15140f}
+.qs [aria-pressed=true]::before{transform:none}
+.qs [aria-pressed=true] span{color:#4a4416}
+.win{background:var(--bg);border-radius:18px;overflow:hidden;box-shadow:0 0 0 1px var(--line),0 40px 70px -40px #0007}
+.win .q{display:flex;gap:12px;align-items:center;padding:12px 24px;border-bottom:1px solid var(--line)}
+.win .q svg{flex:none}
+.win .q input{flex:1;border:0;background:none;outline:0;font-size:20px;font-weight:500;height:44px}
+.win .q:focus-within{box-shadow:inset 0 0 0 3px var(--ink);border-radius:18px 18px 0 0}
+.win output{color:var(--mute);font-size:15px;white-space:nowrap}
+.panes{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);height:540px}
+#list{overflow-y:auto;padding:10px;position:relative;border-right:1px solid var(--line);outline-offset:-3px}
+#list li{position:relative;padding:13px 14px 14px;border-radius:10px;cursor:pointer}
+#list li[aria-selected=true]{background:var(--soft)}
+#list li b{font-size:16px;overflow-wrap:anywhere}
+#list li small{display:block;font-size:13.5px;color:var(--mute)}
+#list li p{font-size:14.5px;line-height:1.45;margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+#list li.empty{cursor:default}
+mark{background:var(--yellow);color:#15140f;border-radius:2px;font-weight:700;padding:0 2px}
+#view{position:relative;background:var(--yellow);display:grid;place-items:center;overflow:hidden;color:#15140f}
+#view .stagebox{position:relative;width:260px;zoom:1.22}
+#view .obj{height:318px;font-size:14px}
+#view .rec{width:240px;margin:auto}
+.beam{position:absolute;left:-12px;right:-12px;top:0;height:3px;background:#15140f;border-radius:3px;pointer-events:none;opacity:0}
+
+.read{align-items:stretch;row-gap:var(--gap);margin-bottom:clamp(56px,7vw,96px)}
+.photo{background:var(--yellow);border-radius:18px;display:grid;place-items:center;min-height:560px;overflow:hidden;position:relative}
+.slip{position:relative;width:min(340px,82%);rotate:-3deg;filter:drop-shadow(0 22px 22px #5a4b0066)}
+.paper{background:linear-gradient(100deg,#fff,#f4f3ee 46%,#fff 50%,#efeee8);color:#24231e;font:18px/1.45 var(--mono);letter-spacing:-.04em;padding:30px 26px;border-radius:10px}
+.paper div{position:relative;display:flex;justify-content:space-between;padding:5px 7px;margin-bottom:4px}
+.paper .c{justify-content:center;text-align:center}
+.paper .big{font-size:24px;font-weight:600}
+.paper div::after{content:"";position:absolute;inset:0;border:2px solid #15140f;border-radius:4px;background:#ffe02e;mix-blend-mode:multiply;transform:scaleX(var(--v,1));transform-origin:left;opacity:min(1,var(--v,1)*4)}
+#beam{position:absolute;left:-26px;right:-26px;top:0;height:4px;border-radius:4px;background:#15140f}
+.out{display:flex;flex-direction:column;justify-content:center}
+.out h2{font-size:clamp(34px,3.7vw,50px);margin-bottom:14px}
+.out ol{margin:26px 0;font:16px/1.4 var(--mono);letter-spacing:-.03em}
+.out li{padding:10px 0;border-top:1px solid var(--line);clip-path:inset(0 calc(100% - var(--v,1)*100%) 0 0)}
+.out li:last-child{border-bottom:1px solid var(--line)}
+
+.kinds{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:28px 0;border-top:2px solid var(--ink);padding-top:18px}
+.kinds h3{font-size:clamp(20px,1.6vw,23px)}
+.kinds code{display:block;font:14px/1.5 var(--mono);letter-spacing:-.03em;color:var(--mute);margin-top:4px}
+
+.how{background:var(--soft)}
+.stick{position:sticky;top:max(92px,50vh - 280px);align-self:start}
+#field{display:block;width:100%;aspect-ratio:7/5}
+.cap{display:flex;justify-content:space-between;gap:16px;margin-top:16px;font-size:15px;color:var(--mute)}
+.cap span:last-child{flex:none}
+.steps li{min-height:58vh;display:flex;flex-direction:column;justify-content:center;gap:12px;transition:opacity .4s}
+.steps .lead{color:inherit}
+.live .steps li:not(.now){opacity:.5}
+
+.eight{row-gap:32px;align-items:center}
+.eight .l{container-type:inline-size}
+.eight strong{display:block;font-size:44cqi;line-height:.8;letter-spacing:-.07em;font-weight:800}
+.eight .hl{display:block;text-align:center;padding:.1em .07em .17em 0;margin:0;border-radius:.05em;white-space:nowrap}
+.eight h2{margin-bottom:16px}
+.race{margin-top:clamp(44px,5vw,72px);border-top:1px solid var(--line);padding-top:clamp(36px,4vw,56px);row-gap:20px;align-items:center}
+.race strong{display:block;font-size:clamp(72px,10.4vw,148px);line-height:1;letter-spacing:-.055em;font-variant-numeric:tabular-nums;margin-left:-.04em}
+.race s{text-decoration:none;font-variant-numeric:normal}
+.race h3{margin-bottom:10px}
+
+.off{background:#15140f;color:#f4f2e9;overflow:clip}
+.off :is(.lead,.quarter p){color:#bdb9aa}
+#cable{--h:clamp(190px,22vw,300px);display:block;height:var(--h);width:calc(var(--h)*1200/260);position:relative;left:50%;translate:-50%;overflow:visible;margin-bottom:clamp(32px,4vw,56px)}
+.off .g{row-gap:32px}
+.off h3{font-size:clamp(22px,1.8vw,24px);margin-bottom:8px}
+
+.asks{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:28px}
+.asks button{min-height:46px;padding:0 20px;border:2px solid #5b584b;border-radius:99px;background:none;font-weight:700;transition:scale .35s var(--spring),background .3s,color .3s,border-color .3s}
+.asks button:active{scale:.94}
+.asks [aria-pressed=true]{background:var(--yellow);border-color:var(--yellow);color:#15140f}
+.player{position:relative}
+#wave{display:block;width:100%;height:clamp(130px,17vw,220px)}
+#seek{position:absolute;left:0;top:0;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}
+.player:has(#seek:focus-visible) #wave{outline:3px solid #fff;outline-offset:8px;border-radius:4px}
+.said{margin-top:clamp(24px,3vw,44px);align-items:start}
+.said .a{grid-column:span 4}.said .b{grid-column:span 8}
+.said strong{display:block;font-size:clamp(48px,6.4vw,88px);line-height:.95;letter-spacing:-.055em}
+#quote{font-size:clamp(28px,3.5vw,50px);font-weight:700;line-height:1.14;letter-spacing:-.03em;min-height:2.28em;text-wrap:balance}
+#quote .t{display:inline-block}
+#quote .w{padding:0 .06em;margin:0 -.06em}
+#quote .w.on{color:#15140f;transition:background-size .55s var(--ease) calc(.3s + var(--n,0)*70ms),color .15s .38s}
+.more{margin-top:clamp(28px,3vw,40px)}
+
+.shots{position:relative;border-radius:18px;overflow:hidden;box-shadow:0 0 0 1px var(--line),0 36px 56px -40px #000a;--cut:50%}
+.shots img{display:block;width:100%;height:auto}
+.shots img+img{position:absolute;inset:0;height:100%;clip-path:inset(0 0 0 var(--cut))}
+.shots i{position:absolute;top:0;bottom:0;left:var(--cut);width:4px;margin-left:-2px;background:var(--yellow)}
+.shots i::after{content:"";position:absolute;top:50%;left:50%;width:48px;height:48px;border-radius:99px;translate:-50% -50%;background:var(--yellow) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none' stroke='%2315140f' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 17l-7 7 7 7M30 17l7 7-7 7'/%3E%3C/svg%3E")}
+.shots input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}
+.shots:has(input:focus-visible){outline:3px solid currentColor;outline-offset:4px}
+
+.get{color-scheme:light;background:var(--yellow);color:#15140f;overflow:clip}
+.get .lead{color:#15140f}
+.tabs{display:flex;gap:6px;margin-top:10px}
+.tabs button{min-height:44px;border:2px solid #15140f;background:none;border-radius:99px;padding:0 18px;font-weight:700;color:#15140f}
+.tabs [aria-pressed=true]{background:#15140f;color:#fff}
+.cmds{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));column-gap:var(--gap)}
+.cmds li{display:grid;grid-row:span 3;grid-template-rows:subgrid;row-gap:14px}
+.cmds p{font-size:16px;line-height:1.45}
+.cmd{display:grid;gap:14px;align-content:space-between;background:#15140f;color:#fff;border-radius:14px;padding:18px 10px 10px}
+.cmd code{font:15px/1.55 var(--mono);letter-spacing:-.02em;overflow-wrap:anywhere;padding:0 10px;min-height:3.1em;white-space:pre-line}
+.cmd button{min-height:44px;border:0;border-radius:8px;background:#35332a;color:#fff;font-size:15px;font-weight:500}
+.cmd button.ok{background:var(--yellow);color:#15140f}
+.get label{display:flex;align-items:flex-start;gap:10px;min-height:44px;font-size:16px;line-height:1.45;font-weight:500;cursor:pointer}
+.get input[type=checkbox]{flex:none;width:22px;height:22px;margin:0;accent-color:#15140f;cursor:pointer}
+.get .shots{margin-top:clamp(36px,4vw,56px);box-shadow:0 0 0 1px #15140f1f,0 36px 56px -40px #5a4b00}
+footer{background:#15140f;color:#f4f2e9;padding:44px var(--side)}
+footer .in{display:flex;flex-wrap:wrap;gap:6px 30px;align-items:center;font-size:15px}
+footer a{min-height:44px;display:inline-flex;align-items:center}
+footer .logo{text-decoration:none}
+
+@media(prefers-reduced-motion:no-preference){@supports(animation-timeline:view()){
+  .head h2,.head .lead,.eight h2,.eight .lead{animation:settle both linear;animation-timeline:view();animation-range:entry 0% cover 34%}
+  .off{animation:open both linear;animation-timeline:view();animation-range:entry 0% entry 75%}
+  .shots{animation:lift both linear;animation-timeline:view();animation-range:entry 0% cover 45%}
+}}
+@keyframes settle{from{transform:translateY(var(--far,46px))}}
+@keyframes open{from{clip-path:inset(0 calc(var(--side)*.5) round 40px 40px 0 0)}to{clip-path:inset(0 0 round 0)}}
+@keyframes lift{from{transform:perspective(1100px) rotateX(16deg) translateY(50px) scale(.95)}}
+
+@media(max-width:1180px){
+  .kinds{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .g>.quarter{grid-column:span 6}
+  .desk{grid-template-columns:repeat(4,minmax(0,1fr))}
+  #view .stagebox{zoom:1}
+}
+@media(max-width:860px){
+  :root{--gap:20px}
+  nav .opt,#spot,.labels{display:none}
+  .shots img{aspect-ratio:1;object-fit:cover;object-position:0 0}
+  .said{row-gap:22px}
+  .cmds{grid-template-columns:minmax(0,1fr)}.cmds li+li{margin-top:30px}.cmd code{min-height:0}
+  .qs{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g>*,.mem .g>*{grid-column:1/-1!important}
+  .desk{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+  .panes{grid-template-columns:minmax(0,1fr);height:auto}
+  #list{max-height:290px;border-right:0;border-bottom:1px solid var(--line)}
+  #view{height:440px}
+  .photo{min-height:500px}
+  .stick{top:68px;background:var(--soft);padding:16px 0;z-index:2}
+  #field{aspect-ratio:5/2;max-height:36vh}
+  .steps li{min-height:48vh}
+}
+@media(max-width:600px){
+  #quote{min-height:3.42em}
+  nav .in{gap:16px}
+  .desk{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;max-height:893px;overflow:clip;margin-inline:-16px;padding-inline:16px}
+  .obj:not(.sheet,.slide){padding:13px 12px}
+  .bar{padding-left:16px;gap:10px}#pause{min-width:92px;padding:0 10px}
+  .win .q{padding-inline:16px}
+  .kinds{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .qs{gap:8px}.qs button{padding:11px 12px}
+  #view .stagebox{width:250px}#view .rec{width:220px}
+  .paper{font-size:16px;padding:28px 18px 36px}
+}
+@media(max-width:379px){
+  nav .in{gap:12px}.logo{font-size:20px;gap:7px}.logo img{width:28px;height:28px}nav .btn{padding:0 16px}
+  .bar{gap:8px;padding-left:12px}.typed input,#mirror{font-size:17px}#pause{min-width:74px;font-size:14px;padding:0 6px}
+  #view .stagebox{zoom:1}.win .q{gap:8px;padding-inline:12px}.win .q input{font-size:17px}
+  .tabs button{padding:0 13px}
+  .sheet td{padding-inline:3px}
+}
+@media(max-height:620px) and (min-width:861px){#field{aspect-ratio:auto;height:calc(100vh - 170px)}.stick{top:84px}}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
+</style>
+</head>
+<body>
+<nav aria-label="Main"><div class="in">
+  <a class="logo" href="#top"><img src="logo.png" width="34" height="34" alt="">SmartLex</a>
+  <a class="opt" href="#why">Why</a><a class="opt" href="#try">Try it</a><a class="opt" href="#files">Files</a><a class="opt" href="#how">How it works</a><a class="opt" href="#speed">Speed</a>
+  <a href="https://github.com/dakshgoel2008/SmartLex">GitHub</a>
+  <a class="btn" href="#install">Install</a>
+  <i id="spot"></i>
+</div></nav>
+
+<main>
+<section class="hero" id="top">
+  <div class="g">
+    <h1 class="l" id="title">Find the file by the words inside it</h1>
+    <p class="r">SmartLex is a search engine for your own computer. It reads your documents, spreadsheets, slides and code, the text in your photos and the words spoken in your recordings, then brings up the right file in milliseconds.</p>
+  </div>
+  <div class="bar" id="bar">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
+    <div class="typed"><input id="hero-q" type="text" value="revenue forecast" aria-label="Search the sample files" autocomplete="off" autocapitalize="off" spellcheck="false"><span id="mirror" aria-hidden="true">revenue forecast</span></div>
+    <button id="pause" type="button">Pause</button>
+  </div>
+  <div class="under"><b id="count">5 files match</b><div class="tries" id="tries"></div></div>
+  <div class="desk" id="desk"></div>
+</section>
+
+<section class="band" id="why">
+  <h2 class="wide">You remember what it said. Your computer wants to know what you named it.</h2>
+  <div class="g labels" aria-hidden="true"><span class="a">You remember</span><span class="b">It was saved as</span><span class="r">SmartLex finds</span></div>
+  <ul class="mem rows" id="mem">
+    <li class="g"><strong class="a">When the car insurance runs out</strong><code class="b">document(3).pdf</code><span class="r">This policy is <span class="hl">valid until 30 June</span> and renews each year</span></li>
+    <li class="g"><strong class="a">Dad’s story about the cake</strong><code class="b">VID_0417.mp4</code><span class="r">At 06:52: then the <span class="hl">wedding cake fell over</span></span></li>
+    <li class="g"><strong class="a">What we paid for the sofa</strong><code class="b">Book1.xlsx</code><span class="r">Living room: <span class="hl">grey sofa 640</span> delivered in May</span></li>
+    <li class="g"><strong class="a">The command that fixed it</strong><code class="b">notes_old.txt</code><span class="r">Same crash again, <span class="hl">fixed by clearing the cache</span> first</span></li>
+  </ul>
+</section>
+
+<section class="band ask" id="try"><div class="g">
+  <div class="r side">
+    <h2>Too many results? Narrow them down.</h2>
+    <p class="lead">Switch these on, one or several at a time, and watch the list shrink. Or type them yourself.</p>
+    <div class="qs" id="qs" role="group" aria-label="Filters"></div>
+  </div>
+  <div class="l">
+    <div class="win" id="win">
+      <div class="q"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
+        <input id="app-q" type="text" aria-label="Search the sample files with filters" autocomplete="off" autocapitalize="off" spellcheck="false"><output id="app-n"></output></div>
+      <div class="panes"><ul id="list" role="listbox" tabindex="0" aria-label="Search results"></ul><div id="view"></div></div>
+    </div>
+  </div>
+</div></section>
+
+<section class="band" id="files">
+  <div class="g read" id="read">
+    <div class="l photo" id="photo"><div class="slip"><div class="paper" id="paper"></div><i id="beam"></i></div></div>
+    <div class="r out"><h2>It reads your photos too</h2><p class="lead">Say you once took a picture of the card on the cabin wall. SmartLex finds each line of text and saves it to the index, even if the photo is sideways.</p><ol id="lines"></ol></div>
+  </div>
+</section>
+
+<section class="band off" id="hear">
+  <div class="head">
+    <h2>It hears your recordings and videos</h2>
+    <p class="lead">Somewhere in this 24-minute voice memo is how much cardamom goes in. Search for it, and SmartLex takes you to the second it was said.</p>
+  </div>
+  <div class="asks" id="asks" role="group" aria-label="Search the recording"></div>
+  <div class="player"><canvas id="wave" aria-hidden="true"></canvas><input id="seek" type="range" min="0" max="1450" value="0" aria-label="Position in the recording"></div>
+  <div class="g said"><div class="a"><strong id="clock">08:31</strong></div><p class="b" id="quote" aria-live="polite"></p></div>
+  <p class="lead more">Works for Hindi, English and 24 other European languages, all on your own computer.</p>
+</section>
+
+<section class="band" id="kinds-all">
+  <div class="head"><h2>One search box for 45 file types</h2></div>
+  <ul class="kinds" id="kinds"></ul>
+</section>
+
+<section class="band how" id="how">
+  <div class="head">
+    <h2>Useful in seconds, complete in the background</h2>
+    <p class="lead">You can search from the start, while SmartLex works through the rest of your files.</p>
+  </div>
+  <div class="g" id="flow">
+    <div class="l stick">
+      <canvas id="field" role="img" aria-label="A grid of files that fill in as they are indexed, swap places when files move, and are written again after damage."></canvas>
+      <div class="cap"><span id="cap">Files found, nothing read yet</span><span>Each tile is a file</span></div>
+    </div>
+    <ol class="r steps" id="steps">
+      <li><h3>Names first</h3><p class="lead">Every file name is searchable within seconds. System and build folders are skipped.</p></li>
+      <li><h3>Then what’s inside</h3><p class="lead">Documents are read first, photos and recordings last. Each file is only read again if it changes.</p></li>
+      <li><h3>Then it looks after itself</h3><p class="lead">New, edited and moved files are picked up while the app is open. After a crash or a power cut, it repairs its own index.</p></li>
+    </ol>
+  </div>
+</section>
+
+<section class="band" id="speed">
+  <div class="g eight" id="eight">
+    <div class="l"><strong><span class="hl">8 ms</span></strong></div>
+    <div class="r"><h2>Half a frame on your screen</h2><p class="lead">That is the median time the engine takes to search 49,072 real files. A 60 Hz display needs about 17 ms to draw a single frame.</p></div>
+  </div>
+  <div class="g race" id="race">
+    <div class="l"><strong id="num">49<s>,</s>072</strong></div>
+    <div class="r"><h3>Files indexed in 35 seconds</h3><p class="lead">That is the first time only. After that, SmartLex is ready in under a second.</p></div>
+  </div>
+  <p class="note">Measured with code and text files on an Intel Core i5-1235U laptop. Photos, scans and recordings take longer.</p>
+</section>
+
+<section class="band off" id="private">
+  <div class="head">
+    <h2>Unplug the internet. Search still works.</h2>
+    <p class="lead">Your files hold your finances, your work and your private life. A tool that reads all of them should have no reason to send any of it anywhere.</p>
+  </div>
+  <svg id="cable" viewBox="0 0 1200 260" preserveAspectRatio="xMidYMid slice" role="img" aria-label="A yellow network cable pulled out of its socket">
+    <defs><linearGradient id="tip" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#bdbab0"/></linearGradient><linearGradient id="bx" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a483e"/><stop offset="1" stop-color="#2b2a23"/></linearGradient></defs>
+    <path id="wire" fill="none" stroke="#ffe02e" stroke-width="22" stroke-linecap="round"/><path id="shine" fill="none" stroke="#fff6b4" stroke-width="4" stroke-linecap="round" transform="translate(0 -6)"/>
+    <path d="M790 130h1300" stroke="#3a382f" stroke-width="22"/>
+    <path d="M650 78h62v104h-62z" fill="#0b0a07"/>
+    <g id="plug">
+      <path d="M384 108l66-18v80l-66-18z" fill="#ffe02e"/><path d="M384 140l66 12v18l-66-18z" fill="#d9b800"/>
+      <path d="M404 103v53M420 99v61M436 95v69" stroke="#b89c00" stroke-width="4"/>
+      <rect x="450" y="86" width="96" height="88" rx="6" fill="url(#tip)"/>
+      <path d="M462 86l58-14 10 4-34 10z" fill="#e6e3d8"/>
+      <path d="M500 102h46M500 113h46M500 124h46M500 135h46M500 146h46M500 157h46" stroke="#8d8a7d" stroke-width="4"/>
+    </g>
+    <path d="M664 46h132a14 14 0 0 1 14 14v140a14 14 0 0 1-14 14H664a14 14 0 0 1-14-14v-18h62V78h-62V60a14 14 0 0 1 14-14z" fill="url(#bx)"/>
+    <path d="M712 78l10-8v120l-10-8z" fill="#5c594c"/>
+    <path d="M664 47h132" stroke="#807c6b" stroke-width="2"/>
+    <circle id="led" cx="778" cy="74" r="7" fill="#5b584b"/>
+  </svg>
+  <div class="g">
+    <div class="quarter"><h3>Nothing is uploaded</h3><p>Reading, listening and searching all happen on your machine.</p></div>
+    <div class="quarter"><h3>No account needed</h3><p>There is no telemetry either, so nobody learns what you search.</p></div>
+    <div class="quarter"><h3>Files are only read</h3><p>SmartLex never edits, moves or deletes one of your own files.</p></div>
+    <div class="quarter"><h3>Easy to remove</h3><p>One button in Settings deletes everything it has stored.</p></div>
+  </div>
+</section>
+
+<section class="band get" id="install">
+  <div class="head">
+    <h2>Three steps to your first search</h2>
+    <p class="lead">You need Python 3.10 to 3.14. The packages are prebuilt, so there is nothing to compile.</p>
+    <div class="tabs" id="tabs" role="group" aria-label="Your system"></div>
+  </div>
+  <ol class="cmds">
+    <li><h3>1. Get pipx</h3><div class="cmd"><code id="c-pipx">python -m pip install --user pipx
+python -m pipx ensurepath</code><button type="button">Copy</button></div><p id="c-note"></p></li>
+    <li><h3>2. Install SmartLex</h3><div class="cmd"><code id="c-get">pipx install smartlex-search</code><button type="button">Copy</button></div><label><input id="speech" type="checkbox"><span>Add speech search for audio and video</span></label></li>
+    <li><h3>3. Open it</h3><div class="cmd"><code>smartlex</code><button type="button">Copy</button></div><p>The window below opens. Drag the line across it to see the light and dark looks.</p></li>
+  </ol>
+  <div class="shots" id="shots">
+    <img src="app-light.webp" width="1800" height="1140" alt="The SmartLex window showing five results for revenue forecast: a Python script, meeting notes, a spreadsheet, a whiteboard photo and a PDF. The photo is open on the right, with the text found in it.">
+    <img src="app-dark.webp" width="1800" height="1140" alt="">
+    <i></i><input id="look" type="range" min="0" max="100" value="50" aria-label="How much of the window is shown in the light look">
+  </div>
+  <p class="more">Updating, searching from a terminal and removing SmartLex are explained in the <a href="https://github.com/dakshgoel2008/SmartLex#install">README</a>.</p>
+</section>
+</main>
+
+<footer><div class="in">
+  <a class="logo" href="#top"><img src="logo.png" width="34" height="34" alt="">SmartLex</a>
+  <a href="https://github.com/dakshgoel2008/SmartLex">Source on GitHub</a>
+  <a href="https://pypi.org/project/smartlex-search/">PyPI</a>
+  <a href="https://github.com/dakshgoel2008/SmartLex/issues">Report a problem</a>
+  <a href="https://github.com/dakshgoel2008/SmartLex/blob/main/LICENSE">License</a>
+  <span>© 2025 Daksh Goel</span>
+</div></footer>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const smooth = t => t * t * (3 - 2 * t);
+const mix = (a, b, t) => a + (b - a) * t;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// A damped spring sampled into a CSS linear() easing
+const spring = z => {
+  const w = 7 / z, d = w * Math.sqrt(1 - z * z);
+  const at = t => 1 - Math.exp(-7 * t) * (Math.cos(d * t) + (z * w / d) * Math.sin(d * t));
+  return `linear(${Array.from({length: 41}, (_, i) => (i === 40 ? 1 : at(i / 40)).toFixed(4)).join(',')})`;
+};
+const canSpring = CSS.supports('transition-timing-function', 'linear(0,1)');
+const SPRING = canSpring ? spring(.74) : 'cubic-bezier(.2,.8,.2,1)';
+document.documentElement.style.setProperty('--spring', SPRING);
+
+const samples = [
+  {n: 'Q3_financial_report.pdf', p: 'Documents/Finance', k: 'doc', c: 'pdf', h: '<h4>Outlook</h4><p>The revenue forecast for the fourth quarter rises to 2.4M, driven by renewals.</p><p>Hiring remains the main risk. Two senior roles are still open.</p>'},
+  {n: 'IMG_4471.jpg', p: 'Pictures/Phone', k: 'image', c: 'rec', h: '<h4>CITY HARDWARE</h4><p class="c">14 Mill Road</p><div><span>Cordless drill</span> <span>89.99</span></div> <div><span>Drill bit set</span> <span>14.39</span></div> <div class="t"><span>Total</span> <span>104.38</span></div> <p>Keep for your 2 year warranty</p>'},
+  {n: 'whiteboard.png', p: 'Pictures/Meetings', k: 'image', c: 'board', h: '<p><b>Q4 revenue forecast</b></p> <p>target 2.4M (+18%)</p> <p>risks: hiring, supply chain</p>'},
+  {n: 'lecture_07_final(2).pptx', p: 'Documents/Uni', k: 'slide', c: 'slide', h: '<section><h4>Back&shy;propagation</h4> <p>The chain rule, applied backwards through a neural network</p></section> <p>Notes: ask why the gradient fades in early layers.</p>'},
+  {n: 'forecast_model.py', p: 'Projects/planning', k: 'code', c: 'code', h: '<p><i>def</i> revenue_forecast( history, months=3):</p> <p>window = history[-6:]</p> <p>mean = sum(window) / len(window)</p> <p><i>return</i> [mean] * months</p>'},
+  {n: 'scan0042.pdf', p: 'Documents/Home', k: 'doc', c: 'pdf scan', h: '<h4>Lease, section 9</h4><p>The tenant will receive the security deposit within 30 days of moving out, less any repairs.</p><p>Both parties inspect the flat together on the last day.</p>'},
+  {n: 'budget_2026.xlsx', p: 'Documents/Finance', k: 'sheet', c: 'sheet', h: '<table><tr><td>Team </td><td>Revenue forecast </td><td>Costs </td></tr><tr><td>Sales </td><td>1.2M </td><td>410K </td></tr><tr><td>Care </td><td>350K </td><td>290K </td></tr><tr><td>Ops </td><td>90K </td><td>60K </td></tr><tr><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></table>'},
+  {n: 'Screenshot 2026-03-02.png', p: 'Pictures/Screenshots', k: 'image', c: 'code term', h: '<p>$ make release</p> <p>linking app</p> <p>error: linker command failed with exit code 1</p> <p>$ _</p>'},
+  {n: 'planning_notes.md', p: 'Documents/Meetings', k: 'doc', c: 'md', h: '<h4># Planning, 14 October</h4><p>We updated the revenue forecast after the client call.</p><p>Marketing wants the Q4 numbers by Friday.</p><p>- book the room</p>'},
+  {n: 'interview_cut3.m4a', p: 'Recordings', k: 'audio', c: 'srt', h: '<svg viewBox="0 0 218 40" aria-hidden="true"><path d="M4 18v3M10 18v3M16 17v6M22 5v30M28 12v16M34 13v14M40 18v3M46 13v14M52 6v28M58 14v12M64 11v17M70 18v3M76 9v22M82 18v4M88 5v30M94 17v6M100 18v3M106 13v13M112 8v24M118 8v24M124 15v9M130 18v3M136 17v7M142 4v33M148 18v3M154 11v17M160 18v3M166 9v21M172 12v15M178 7v26M184 14v11M190 18v3M196 10v19M202 13v14M208 5v29M214 18v3"/></svg><small>00:12:41</small> <p>We started running the company from a kitchen table.</p> <small>00:12:46</small> <p>Nobody had a real desk.</p> <small>00:12:49</small> <p>Or a salary.</p>'},
+  {n: 'bread_book.epub', p: 'Books', k: 'doc', c: 'pdf', h: '<h4>Slow dough</h4><p>Let the dough rest overnight in a cold place.</p><p>Run a wet knife along the top before it goes in the oven, then bake until the crust sounds hollow.</p>'},
+  {n: 'thesis_ch2.docx', p: 'Documents/Uni', k: 'doc', c: 'pdf', h: '<h4>2.1 Recall</h4><p>People recall the meaning of a passage long after they forget its title or where it was kept.</p><p>Labels fade first.</p>'}
+];
+
+// Search: a port of the scoring in cpp/src/inverted_index.cpp and the stemmer in tokenizer.cpp
+
+const words = s => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+const hasVowel = s => /[aeiouy]/.test(s);
+function stem(word) {
+  if (word.length <= 3 || /\d/.test(word)) return word;
+  let w = word;
+  if (w.endsWith('sses')) w = w.slice(0, -2);
+  else if (w.endsWith('ies') && w.length > 4) w = w.slice(0, -2);
+  else if (/(ss|us|is)$/.test(w)) ;
+  else if (/(ches|shes|xes|zes)$/.test(w) && w.length > 4) w = w.slice(0, -2);
+  else if (w.endsWith('s')) w = w.slice(0, -1);
+
+  if (w.endsWith('ization') && w.length >= 10) w = w.slice(0, -7) + 'ize';
+  else if (w.endsWith('ation') && w.length >= 8) w = w.slice(0, -5);
+  else if (/(ment|ness)$/.test(w) && w.length >= 8) w = w.slice(0, -4);
+
+  const bare = w.endsWith('ing') && w.length >= 6 ? w.slice(0, -3) : w.endsWith('ed') && w.length >= 5 ? w.slice(0, -2) : '';
+  if (bare && hasVowel(bare)) w = bare.replace(/([bdgmnprt])\1$/, '$1');
+  if (w.length >= 5 && w.endsWith('e') && hasVowel(w.slice(0, -1))) w = w.slice(0, -1);
+  if (w.length > 4 && /[^aeiouy]y$/.test(w)) w = w.slice(0, -1) + 'i';
+  return w;
+}
+const stopWords = new Set(('a an and are as at be but by for from had has have he her his how i if in into is it its me my no not of on or our out ' +
+  'she so some such than that the their them then there these they this to too up us very was we were what when where which who whom why will with would you your').split(' '));
+const groups = {
+  image: 'png jpg jpeg webp bmp tiff tif gif svg', audio: 'mp3 wav flac m4a ogg aac wma opus', video: 'mp4 mkv mov webm avi flv wmv m4v',
+  doc: 'pdf docx doc odt rtf txt md epub rst', sheet: 'xlsx xls csv tsv ods', slide: 'pptx ppt odp',
+  code: 'py cpp c h hpp js ts html htm css json xml yaml yml sh rs go java'
+};
+const groupName = {images: 'image', img: 'image', photo: 'image', photos: 'image', music: 'audio', sound: 'audio', podcast: 'audio', videos: 'video', movie: 'video', vid: 'video', docs: 'doc', document: 'doc', documents: 'doc', spreadsheet: 'sheet', excel: 'sheet', slides: 'slide', presentation: 'slide', ppt: 'slide', source: 'code'};
+const distance = (a, b) => {
+  let row = [...Array(b.length + 1).keys()];
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++)
+      next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] !== b[j - 1]));
+    row = next;
+  }
+  return row[b.length];
+};
+
+function makeIndex(files) {
+  const exact = new Map(), stems = new Map();
+  const post = (map, word, i) => {
+    if (!map.has(word)) map.set(word, new Map());
+    const docs = map.get(word);
+    if (!docs.has(i)) docs.set(i, {title: 0, at: []});
+    return docs.get(i);
+  };
+  let total = 0;
+  files.forEach((f, i) => {
+    f.i = i;
+    f.ext = f.n.split('.').pop().toLowerCase();
+    f.path = `${f.p}/${f.n}`;
+    const body = words(f.text);
+    f.len = Math.max(1, body.length);
+    total += body.length;
+    for (const w of words(f.n)) {
+      post(exact, w, i).title++;
+      if (stem(w) !== w) post(stems, stem(w), i).title++;
+    }
+    body.forEach((w, at) => {
+      post(exact, w, i).at.push(at);
+      const s = stem(w);
+      if (s !== w) post(stems, s, i).at.push(at);
+    });
+  });
+  return {files, exact, stems, avg: total / files.length || 100};
+}
+
+function closest(exact, term) {
+  if (term.length < 4 || /\d/.test(term)) return '';
+  const max = term.length >= 7 ? 2 : 1;
+  let best = max + 1, most = 0, word = '';
+  for (const [w, docs] of exact) {
+    if (w[0] !== term[0] || Math.abs(w.length - term.length) > max) continue;
+    const d = distance(term, w);
+    if (d > max || d > best) continue;
+    let freq = 0;
+    for (const p of docs.values()) freq += p.title + p.at.length;
+    if (d < best || freq > most) [best, most, word] = [d, freq, w];
+  }
+  return word;
+}
+
+function parse(query) {
+  const terms = [], phrases = [], not = [], exts = new Set(), loose = [];
+  let folder = '';
+  const rest = query.replace(/"([^"]*)"/g, (_, p) => {
+    const ws = words(p);
+    if (ws.length) { phrases.push(ws); terms.push(...ws); }
+    return '';
+  });
+  for (const part of rest.toLowerCase().split(/\s+/).filter(Boolean)) {
+    const [, op, value] = part.match(/^(ext|type|path|in):(.*)$/) || [];
+    if (op === 'path' || op === 'in') folder = value;
+    else if (op) { if (value) (groups[groupName[value] || value]?.split(' ') || value.split(',')).forEach(e => e && exts.add(e.replace(/^\./, ''))); }
+    else if (part.length > 1 && part[0] === '-') not.push(...words(part).slice(0, 1));
+    else loose.push(...words(part));
+  }
+  const useful = loose.filter(w => !stopWords.has(w));
+  terms.push(...(useful.length ? useful : loose));
+  return {terms: [...new Set(terms)], phrases, not, exts, folder};
+}
+
+// "live" also matches the start of the word still being typed.
+function search({files, exact, stems, avg}, query, live) {
+  const {terms, phrases, not, exts, folder} = parse(query), match = new Set();
+  const allowed = f => (!exts.size || exts.has(f.ext)) && f.path.toLowerCase().includes(folder) && !not.some(w => exact.get(w)?.has(f.i));
+  if (!terms.length) return {hits: exts.size || folder ? files.filter(allowed) : [], match};
+  const found = new Map();
+  terms.forEach((term, t) => {
+    const docs = new Map(), root = stem(term);
+    const add = (postings, weight) => postings?.forEach((p, i) => { if (!docs.has(i) && allowed(files[i])) docs.set(i, {p, weight}); });
+    add(exact.get(term), 1);
+    if (root !== term) add(exact.get(root), .85);
+    add(stems.get(root), .85);
+    let also = '';
+    if (!docs.size && live && t === terms.length - 1 && term.length > 1)
+      for (const [w, p] of exact) if (w.startsWith(term)) { add(p, .85); match.add(w); }
+    if (!docs.size && (also = closest(exact, term))) add(exact.get(also), .7);
+    if (!docs.size) return;
+    for (const w of exact.keys()) if (w === term || w === also || (!also && stem(w) === root)) match.add(w);
+    const idf = Math.log(1 + (files.length - docs.size + .5) / (docs.size + .5));
+    docs.forEach(({p, weight}, i) => {
+      const tf = p.at.length + 5 * p.title;
+      const d = found.get(i) || {score: 0, seen: 0, spots: []};
+      d.score += idf * weight * tf * 2.2 / (tf + 1.2 * (.25 + .75 * files[i].len / avg));
+      d.seen++;
+      if (p.at.length) d.spots.push(p.at[0]);
+      found.set(i, d);
+    });
+  });
+  const inOrder = (i, ws) => exact.get(ws[0])?.get(i)?.at.some(at => ws.every((w, k) => exact.get(w)?.get(i)?.at.includes(at + k)));
+  const hits = [];
+  found.forEach((d, i) => {
+    if (!phrases.every(p => inOrder(i, p))) return;
+    if (terms.length > 1) d.score *= 1 + 1.5 * d.seen / terms.length;
+    for (let k = 1; k < d.spots.length; k++) {
+      const gap = Math.abs(d.spots[k] - d.spots[k - 1]);
+      if (gap === 1) d.score += 2.5;
+      else if (gap <= 5) d.score += 1 / gap;
+    }
+    hits.push({f: files[i], ...d});
+  });
+  hits.sort((a, b) => Math.abs(a.score - b.score) > 1e-9 ? b.score - a.score : b.seen - a.seen || (a.f.path < b.f.path ? -1 : 1));
+  return {hits: hits.map(h => h.f), scores: hits.map(h => h.score), match};
+}
+
+// Sample papers
+
+const splitWords = s => s.split(/([\p{L}\p{N}]+)/u);
+function wrapWords(root) {
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), nodes = [];
+  while (walk.nextNode()) nodes.push(walk.currentNode);
+  for (const node of nodes) node.replaceWith(...splitWords(node.data).map((t, j) => {
+    if (j % 2 === 0) return t;
+    const s = document.createElement('span');
+    s.className = 'w';
+    s.textContent = t;
+    return s;
+  }));
+}
+function light(root, match) {
+  let n = 0;
+  root.querySelectorAll('.w').forEach(s => {
+    const on = match.has(s.textContent.toLowerCase());
+    if (on) s.style.setProperty('--n', n++);
+    s.classList.toggle('on', on);
+  });
+}
+const paper = f => {
+  const el = document.createElement('div');
+  el.className = 'obj ' + f.c;
+  el.innerHTML = f.h.replace(/<\/(h4|p)></g, '</$1> <');
+  return el;
+};
+for (const f of samples) {
+  f.el = document.createElement('figure');
+  f.el.className = 'tile';
+  const obj = paper(f), name = document.createElement('figcaption');
+  f.text = obj.textContent.replace(/\u00ad/g, '').replace(/\s+/g, ' ').trim();
+  wrapWords(obj);
+  name.textContent = f.n;
+  f.el.append(obj, name);
+  $('desk').append(f.el);
+}
+const sampleIndex = makeIndex(samples);
+
+// Hero desk: matches glide to the front, and a new search picks up papers mid-flight.
+
+function layDesk(query, live) {
+  const {hits, match} = search(sampleIndex, query, live);
+  const desk = $('desk');
+  const before = samples.map(f => f.el.getBoundingClientRect());
+  samples.forEach(f => f.el.getAnimations().forEach(a => a.cancel()));
+  const order = [...hits, ...samples.filter(f => !hits.includes(f))];
+  if (order.some((f, i) => desk.children[i] !== f.el)) desk.append(...order.map(f => f.el));
+  desk.classList.toggle('found', hits.length > 0);
+  samples.forEach(f => { f.el.classList.toggle('hit', hits.includes(f)); light(f.el, match); });
+  const n = hits.length;
+  $('count').textContent = !query.trim() ? '12 files on this desk' : n ? `${n} ${n === 1 ? 'file matches' : 'files match'}` : 'No file on this desk matches';
+  if (calm) return;
+  order.forEach((f, i) => {
+    const a = before[f.i], b = f.el.getBoundingClientRect(), x = a.left - b.left, y = a.top - b.top;
+    if (Math.abs(x) + Math.abs(y) < 1) return;
+    const hit = i < n, tilt = clamp(x / 90, -5, 5);
+    f.el.style.zIndex = hit ? 2 : 0;
+    f.el.animate([
+      {transform: `translate(${x}px,${y}px)`},
+      {transform: `translate(${x * .45}px,${y * .45 - (hit ? 26 : 0)}px) rotate(${hit ? -tilt : 0}deg) scale(${hit ? 1.05 : .97})`, offset: .3},
+      {transform: 'none'}
+    ], {duration: hit ? 900 : 700, delay: hit ? i * 45 : 0, easing: SPRING, fill: 'backwards'});
+  });
+}
+
+const tour = ['revenue forecast', 'cordless drill', 'recieve deposit', 'neural network', 'run'];
+const box = $('hero-q');
+let playing = !calm, at = 0, turn = 0, deskSeen = true;
+const typeInto = v => { box.value = v; $('mirror').textContent = v; };
+const setPlaying = on => {
+  playing = on;
+  turn++;
+  $('bar').classList.toggle('still', !on);
+  $('pause').textContent = on ? 'Pause' : 'Play demo';
+  if (on) play(turn);
+};
+async function play(id) {
+  const alive = () => playing && id === turn;
+  while (alive()) {
+    await sleep(3600);
+    while (alive() && (!deskSeen || document.hidden)) await sleep(300);
+    if (!alive()) return;
+    const next = tour[at = (at + 1) % tour.length];
+    for (let d = 46; box.value; d = Math.max(14, d * .86)) { typeInto(box.value.slice(0, -1)); await sleep(d); if (!alive()) return; }
+    await sleep(260);
+    for (const ch of next) { if (!alive()) return; typeInto(box.value + ch); await sleep(ch === ' ' ? 130 : 48 + Math.random() * 62); }
+    await sleep(240);
+    if (alive()) layDesk(next);
+  }
+}
+$('pause').onclick = () => setPlaying(!playing);
+box.addEventListener('focus', () => { if (playing) { setPlaying(false); box.select(); } });
+let wait;
+box.addEventListener('input', () => { clearTimeout(wait); wait = setTimeout(() => layDesk(box.value, true), 120); });
+$('tries').innerHTML = tour.map(q => `<button type="button">${q}</button>`).join('');
+$('tries').onclick = e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  setPlaying(false);
+  typeInto(b.textContent);
+  layDesk(box.value);
+};
+layDesk(box.value);
+new IntersectionObserver(es => deskSeen = es.at(-1).isIntersecting).observe($('desk'));
+
+if (calm) setPlaying(false);
+else {
+  $('title').innerHTML = $('title').textContent.split(' ').map(w => `<span><b>${w}</b></span>`).join(' ');
+  $('title').querySelectorAll('b').forEach((b, i) => b.animate([{transform: 'translateY(115%) rotate(5deg)'}, {transform: 'none'}], {duration: 900, delay: i * 45, easing: SPRING, fill: 'backwards'}));
+  // The papers start as one pile and deal themselves out.
+  const d = $('desk').getBoundingClientRect();
+  [...$('desk').children].forEach((el, i) => {
+    const b = el.getBoundingClientRect();
+    const x = d.left + d.width / 2 - b.left - b.width / 2, y = d.top + 60 - b.top;
+    const pile = `translate(${x}px,${y}px) rotate(${(i * 53 % 17) - 8}deg)`;
+    el.style.zIndex = 12 - i;
+    el.animate([{transform: `translateY(60vh) ${pile}`}, {transform: pile, offset: .3}, {transform: pile, offset: .38}, {transform: 'none'}], {duration: 1700, delay: i * 38, easing: SPRING, fill: 'backwards'});
+  });
+  play(turn);
+}
+
+// Results window
+
+const filters = [
+  ['-client', 'Leave out a word'],
+  ['path:meetings', 'Look in one folder'],
+  ['type:image', 'Only one kind of file'],
+  ['"q4 revenue"', 'Only this exact phrase']
+];
+const kindName = {doc: 'Document', sheet: 'Spreadsheet', slide: 'Presentation', image: 'Image', code: 'Code', audio: 'Recording'};
+$('qs').innerHTML = filters.map(([q, t]) => `<button type="button"><b>${q.replace(/"/g, '&quot;')}</b><span>${t}</span></button>`).join('');
+const qButtons = [...$('qs').children];
+let shown = {hits: [], match: new Set()}, picked = -1;
+
+const marked = (s, match) => splitWords(s).map(t => {
+  if (!match.has(t.toLowerCase())) return t;
+  const m = document.createElement('mark');
+  m.textContent = t;
+  return m;
+});
+function excerpt(f, match, before, size) {
+  if (f.text.length <= size) return f.text;
+  let start = 0;
+  for (const m of f.text.matchAll(/[\p{L}\p{N}]+/gu)) if (match.has(m[0].toLowerCase())) { start = m.index; break; }
+  start = Math.max(0, start - before);
+  if (start) start = f.text.indexOf(' ', start) + 1 || start;
+  return (start ? '… ' : '') + f.text.slice(start, start + size) + (start + size < f.text.length ? ' …' : '');
+}
+
+function openFile(i, jump) {
+  const f = shown.hits[i];
+  picked = i;
+  [...$('list').children].forEach((li, j) => li.setAttribute('aria-selected', i === j));
+  if (!f) { $('list').removeAttribute('aria-activedescendant'); return $('view').replaceChildren(); }
+  $('list').setAttribute('aria-activedescendant', 'hit-' + i);
+  if (jump) {
+    const li = $('list').children[i], list = $('list');
+    list.scrollTop = clamp(list.scrollTop, li.offsetTop + li.offsetHeight - list.clientHeight + 10, li.offsetTop - 10);
+  }
+  const holder = document.createElement('div');
+  holder.className = 'stagebox';
+  const obj = paper(f);
+  wrapWords(obj);
+  holder.append(obj);
+  const old = $('view').querySelector('.stagebox:last-child');
+  $('view').replaceChildren(holder);
+  const photo = f.k === 'image' && !calm;
+  if (!calm) {
+    if (old) {
+      old.style.position = 'absolute';
+      $('view').prepend(old);
+      old.animate([{}, {transform: 'translateY(-30px) scale(.9)', opacity: 0}], {duration: 260, easing: 'ease-in', fill: 'forwards'}).finished.then(() => old.remove(), () => {});
+    }
+    holder.animate([{transform: 'translateY(105%) rotate(5deg)'}, {transform: 'none'}], {duration: 850, easing: SPRING});
+  }
+  if (photo) {
+    const beam = document.createElement('i');
+    beam.className = 'beam';
+    holder.append(beam);
+    beam.animate([{transform: 'translateY(0)', opacity: 1}, {transform: 'translateY(318px)', opacity: 1, offset: .96}, {transform: 'translateY(318px)', opacity: 0}], {duration: 900, delay: 480, easing: 'cubic-bezier(.5,0,.4,1)'});
+  }
+  const match = shown.match;
+  setTimeout(() => light(obj, match), calm ? 0 : photo ? 900 : 60);
+}
+
+function showResults(query, live) {
+  shown = search(sampleIndex, query, live);
+  const {hits, match} = shown;
+  $('app-n').textContent = query.trim() ? `${hits.length} ${hits.length === 1 ? 'result' : 'results'}` : `${samples.length} files`;
+  qButtons.forEach((b, i) => b.setAttribute('aria-pressed', query.toLowerCase().includes(filters[i][0])));
+  $('list').replaceChildren(...hits.map((f, i) => {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    li.id = 'hit-' + i;
+    const name = document.createElement('b'), path = document.createElement('small'), text = document.createElement('p');
+    name.append(...marked(f.n, match));
+    path.textContent = `${kindName[f.k]} in ${f.p}`;
+    text.append(...marked(excerpt(f, match, 30, 150), match));
+    li.append(name, path, text);
+    if (!calm) li.animate([{transform: `translateY(${24 + i * 14}px)`, opacity: 0}, {transform: 'none', opacity: 1}], {duration: 600, delay: Math.min(i, 8) * 45, easing: SPRING, fill: 'backwards'});
+    return li;
+  }));
+  $('list').scrollTop = 0;
+  if (!hits.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = query.trim() ? 'No file matches. Try fewer words or a different spelling.' : 'Type a word to search.';
+    $('list').append(li);
+  }
+  openFile(hits.length ? 0 : -1);
+}
+$('list').onclick = e => {
+  const i = [...$('list').children].indexOf(e.target.closest('li'));
+  if (i >= 0 && i !== picked && shown.hits.length) openFile(i);
+};
+$('win').onkeydown = e => {
+  const step = {ArrowDown: 1, ArrowUp: -1}[e.key];
+  if (!step || !shown.hits.length) return;
+  e.preventDefault();
+  const next = clamp(picked + step, 0, shown.hits.length - 1);
+  if (next !== picked) openFile(next, true);
+};
+qButtons.forEach((b, i) => b.onclick = () => {
+  const [rule] = filters[i], q = $('app-q').value;
+  const next = q.toLowerCase().includes(rule) ? q.replace(new RegExp(rule, 'i'), ' ') : q + ' ' + rule;
+  $('app-q').value = next.replace(/\s+/g, ' ').trim();
+  showResults($('app-q').value);
+});
+let wait2;
+$('app-q').oninput = () => { clearTimeout(wait2); wait2 = setTimeout(() => showResults($('app-q').value, true), 120); };
+$('app-q').value = 'forecast';
+showResults('forecast');
+
+// File kinds and the photo being read
+
+const kinds = [['Documents', '.pdf .docx'], ['Sheets', '.xlsx .csv'], ['Slides', '.pptx .odp'], ['Code', '.py .js'], ['Photos', '.jpg .png'], ['Audio', '.mp3 .m4a'], ['Video', '.mp4 .mov'], ['Subtitles', '.srt .vtt']];
+$('kinds').innerHTML = kinds.map(([a, b]) => `<li><h3>${a}</h3><code>${b}</code></li>`).join('');
+
+const card = [['PINE CABIN', '', 'c big'], ['Wifi', 'CabinGuest'], ['Password', 'pinecone42'], ['Checkout', '11:00'], ['Bins go out', 'Monday'], ['Please shut the gate', '', 'c']];
+$('paper').innerHTML = card.map(([a, b, c = '']) => `<div class="${c}"><span>${a}</span>${b && `<span>${b}</span>`}</div>`).join('');
+$('lines').innerHTML = card.map(([a, b]) => `<li>${a} ${b}</li>`).join('');
+function readPhoto(p) {
+  const slip = $('paper'), y = p * slip.offsetHeight;
+  $('beam').style.transform = `translateY(${y}px)`;
+  $('beam').style.opacity = clamp(p * 20) * clamp((1 - p) * 20);
+  [...slip.children].forEach((line, i) => {
+    const v = p >= 1 ? 1 : clamp((y - line.offsetTop) / (line.offsetHeight * 1.1));
+    line.style.setProperty('--v', v);
+    $('lines').children[i].style.setProperty('--v', smooth(v));
+  });
+}
+
+// Indexing scene
+
+const canvas = $('field'), pen = canvas.getContext('2d');
+const tiles = Array.from({length: 240}, (_, i) => ({pic: (i * 7919) % 13 < 2, wob: (i * 37 % 101) / 101, len: .45 + (i * 53 % 47) / 100}));
+const swaps = {26: 109, 109: 26, 174: 63, 63: 174};
+const captions = ['Files found, nothing read yet', 'Names are searchable', 'Contents are searchable', 'Photos and audio are searchable', 'Changed files are updated', 'Lost entries are written again'];
+let shade = {}, stageNow = calm ? 3.9 : 0;
+function readShades() {
+  const css = v => { $('cap').style.color = `var(${v})`; const c = getComputedStyle($('cap')).color; $('cap').style.color = ''; return c; };
+  shade = {ink: css('--ink'), bg: css('--bg'), line: css('--line'), yellow: '#ffe02e', black: '#15140f'};
+}
+function drawField(p) {
+  stageNow = p;
+  const W = canvas.clientWidth, H = canvas.clientHeight, dpr = Math.min(devicePixelRatio || 1, 2);
+  if (!W) return;
+  if (canvas.width !== Math.round(W * dpr)) { canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr); }
+  pen.setTransform(dpr, 0, 0, dpr, 0, 0);
+  pen.clearRect(0, 0, W, H);
+  const cols = W / H > 2 ? 30 : 20, rows = 240 / cols, cw = W / cols, ch = H / rows;
+  const w = cw * .76, h = Math.min(ch * .8, w * 1.32), gx = (W - w) / (cols - 1), gy = (H - h) / (rows - 1);
+  const slot = i => [(i % cols) * gx, Math.floor(i / cols) * gy];
+  const stage = (n, i) => {
+    const s = clamp((p - n) / .62), d = ((i % cols) / cols + Math.floor(i / cols) / rows) / 2 * .75 + tiles[i].wob * .25;
+    return smooth(clamp(s * 2 - d));
+  };
+  const draw = i => {
+    const t = tiles[i];
+    let [x, y] = slot(i), s = mix(.6, 1, stage(0, i)), hot = 0;
+    const alpha = mix(.35, 1, stage(0, i));
+    if (swaps[i] !== undefined) {
+      const m = smooth(clamp((p - 4.25) / .5)), [tx, ty] = slot(swaps[i]);
+      x = mix(x, tx, m);
+      y = mix(y, ty, m) - Math.sin(m * Math.PI) * h * .8;
+      hot = Math.max(hot, smooth(clamp((p - 4.1) / .2)));
+      s *= 1 + Math.sin(m * Math.PI) * .5;
+      hot *= 1 - smooth(clamp((p - 5) / .2));
+    }
+    // Damage spreads from one corner, then the same tiles are written again.
+    const far = Math.hypot((i % cols) / cols - .72, Math.floor(i / cols) / rows - .4) + t.wob * .12;
+    const broken = far < .42 ? smooth(clamp((p - 5.04 - far * .35) / .16)) : 0, fixed = smooth(clamp((p - 5.46 - far * .6) / .2));
+    const lost = broken * (1 - fixed), glow = broken * Math.sin(fixed * Math.PI);
+    if (broken) { hot = Math.max(hot, glow); y += lost * h * .35 * t.wob; s *= 1 - lost * .12 + glow * .18; }
+    const ink = hot > .5 ? shade.black : shade.ink;
+    pen.save();
+    pen.globalAlpha = alpha;
+    pen.translate(x + w / 2, y + h / 2);
+    pen.rotate(lost * (t.wob - .5) * .9);
+    pen.scale(s, s);
+    pen.translate(-w / 2, -h / 2);
+    pen.beginPath();
+    pen.roundRect(0, 0, w, h, w * .09);
+    pen.fillStyle = shade.bg;
+    pen.fill();
+    if (hot) { pen.globalAlpha = alpha * hot; pen.fillStyle = shade.yellow; pen.fill(); pen.globalAlpha = alpha; }
+    pen.strokeStyle = hot > .5 ? shade.black : shade.line;
+    pen.lineWidth = 1.2 / s;
+    pen.stroke();
+    const pad = w * .15, inner = w - pad * 2, rule = h * .075, kept = 1 - lost, name = stage(1, i) * kept, body = stage(2, i) * kept, seen = stage(3, i) * kept;
+    pen.fillStyle = ink;
+    pen.fillRect(pad, h * .12, inner * t.len * name, rule * 1.25);
+    pen.globalAlpha = alpha * .55;
+    if (t.pic) {
+      pen.beginPath();
+      pen.moveTo(pad, h * .66);
+      pen.lineTo(pad + inner * .35, h * .36);
+      pen.lineTo(pad + inner * .6, h * .54);
+      pen.lineTo(pad + inner * .75, h * .44);
+      pen.lineTo(w - pad, h * .66);
+      pen.globalAlpha = alpha * .28;
+      pen.fill();
+      pen.globalAlpha = alpha * .55;
+      pen.fillRect(pad, h * .74, inner * seen, rule);
+      pen.fillRect(pad, h * .86, inner * .6 * seen, rule);
+    } else for (let r = 0; r < 4; r++)
+      pen.fillRect(pad, h * (.34 + r * .15), inner * (r === 3 ? .55 : 1 - ((i + r) % 3) * .09) * clamp(body * 2.2 - r * .4), rule);
+    pen.restore();
+  };
+  const top = i => swaps[i] !== undefined;
+  tiles.forEach((_, i) => top(i) || draw(i));
+  tiles.forEach((_, i) => top(i) && draw(i));
+}
+// Three steps of text cover the six stages of the drawing.
+const steps = [...$('steps').children], stageAt = [0, 2, 4, 6], stepOf = p => Math.floor(p / 2);
+const stageOf = s => { const i = Math.min(2, Math.floor(s)); return mix(stageAt[i], stageAt[i + 1], s - i); };
+let stepNow = -1;
+function showStep(stage) {
+  if (stage === stepNow) return;
+  stepNow = stage;
+  $('cap').textContent = captions[stage];
+  steps.forEach((s, j) => s.classList.toggle('now', stepOf(stage) === j));
+}
+$('flow').classList.add('live');
+const redraw = () => { readShades(); drawField(stageNow); };
+new ResizeObserver(redraw).observe(canvas);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
+new MutationObserver(redraw).observe(document.documentElement, {attributeFilter: ['data-theme']});
+
+// Network cable: the wire bends to follow the plug.
+
+function pullPlug(p) {
+  const x = mix(132, 0, p);
+  $('plug').setAttribute('transform', `translate(${x} 0) rotate(${smooth(p) * 3} 384 130)`);
+  const end = 388 + x, sag = mix(6, 78, p);
+  const d = `M-900 ${120 + sag}C-500 ${120 + sag} ${-320 + x * .5} ${130 - sag} ${-40 + x * .6} ${126 - sag * .9}S${end - 170} ${140 + sag} ${end} 130`;
+  $('wire').setAttribute('d', d);
+  $('shine').setAttribute('d', d);
+  $('led').setAttribute('fill', p < .12 ? '#ffe02e' : '#5b584b');
+}
+
+// A voice memo: a search moves the playhead to the line where the word was said.
+
+const memo = [
+  [12, 'Is it recording? Good. This is how my mother made it.'],
+  [228, 'Melt the butter slowly, until it smells like nuts.'],
+  [511, 'Two spoons of cardamom. Your grandfather always said three.'],
+  [725, 'Let the dough rest while you tell someone a story.'],
+  [1000, 'Bake it until the top goes dark, darker than you think.'],
+  [1277, 'Don\u2019t open the oven to check. The oven knows.']
+];
+const asks = ['cardamom', 'butter', 'grandfather', 'oven'], memoLength = 1450;
+const wave = $('wave'), ink = wave.getContext('2d'), seek = $('seek');
+const clock = t => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+let head = 0, grown = calm ? 1 : 0, kick = 0, lineNow = -1, asked = '', memoRun = 0;
+function drawWave() {
+  const W = wave.clientWidth, H = wave.clientHeight, dpr = Math.min(devicePixelRatio || 1, 2);
+  if (!W) return;
+  wave.width = Math.round(W * dpr);
+  wave.height = Math.round(H * dpr);
+  ink.scale(dpr, dpr);
+  const n = Math.floor(W / (W < 600 ? 5 : 8)), gap = W / n, at = head / memoLength * W;
+  for (let i = 0; i < n; i++) {
+    const k = i / n * 200, x = (i + .5) * gap;
+    const talk = .3 + .7 * Math.abs(Math.sin(k * .21 + 1) * Math.cos(k * .083));
+    const loud = talk * (.25 + .75 * Math.abs(Math.sin(k * 12.9898) * Math.cos(k * 4.137)));
+    const near = Math.exp(-(((x - at) / 46) ** 2)), up = smooth(clamp(grown * 1.7 - Math.abs(x / W - .5) * 1.4));
+    const tall = Math.max(3, H * .86 * loud * up * (1 + near * kick * .9));
+    ink.fillStyle = x <= at ? '#ffe02e' : '#69665a';
+    ink.beginPath();
+    ink.roundRect(x - gap * .3, (H - Math.min(H, tall)) / 2, gap * .6, Math.min(H, tall), gap * .3);
+    ink.fill();
+  }
+  ink.fillStyle = '#fff';
+  ink.globalAlpha = clamp(grown * 3 - 2);
+  ink.beginPath();
+  ink.roundRect(clamp(at - 1.5, 0, W - 3), 0, 3, H, 2);
+  ink.fill();
+}
+function showLine(i) {
+  if (i !== lineNow) {
+    lineNow = i;
+    $('clock').textContent = clock(memo[i][0]);
+    $('quote').innerHTML = memo[i][1].split(' ').map(w => `<span class="t">${w}</span>`).join(' ');
+    wrapWords($('quote'));
+    if (!calm) [...$('quote').children].forEach((w, k) => w.animate([{transform: 'translateY(.5em)', opacity: 0}, {transform: 'none', opacity: 1}], {duration: 520, delay: k * 28, easing: SPRING, fill: 'backwards'}));
+  }
+  light($('quote'), new Set([asked]));
+}
+function setHead(t) {
+  head = t;
+  seek.value = t;
+  const i = Math.max(0, memo.findLastIndex(([at]) => at <= t + 1));
+  seek.setAttribute('aria-valuetext', `${clock(t)}, ${memo[i][1]}`);
+  return i;
+}
+function ask(word) {
+  asked = word;
+  [...$('asks').children].forEach(b => b.setAttribute('aria-pressed', b.textContent === word));
+  const spoken = memo.filter(([, s]) => words(s).includes(word));
+
+  const from = head, to = spoken[0][0], id = ++memoRun, start = performance.now(), rise = grown;
+  if (calm) { showLine(setHead(to)); return drawWave(); }
+  const tick = now => {
+    if (id !== memoRun) return;
+    const s = (now - start) / 1000, go = clamp(s / .95);
+    grown = Math.max(rise, clamp(s / 1.1));
+    setHead(mix(from, to, 1 - (1 - go) ** 4));
+    kick = s > .5 ? Math.exp(-(s - .5) * 2.6) * Math.cos((s - .5) * 13) : 0;
+    if (go > .55) showLine(memo.findIndex(([t]) => t === to));
+    if (s < 2.6) requestAnimationFrame(tick); else { kick = 0; setHead(to); }
+    drawWave();
+  };
+  requestAnimationFrame(tick);
+}
+$('asks').innerHTML = asks.map(w => `<button type="button">${w}</button>`).join('');
+$('asks').onclick = e => { const b = e.target.closest('button'); if (b) ask(b.textContent); };
+seek.oninput = () => { memoRun++; kick = 0; grown = 1; showLine(setHead(+seek.value)); drawWave(); };
+new ResizeObserver(drawWave).observe(wave);
+if (calm) ask('cardamom');
+else {
+  showLine(2);
+  new IntersectionObserver((es, eye) => { if (es.at(-1).isIntersecting) { eye.disconnect(); if (!asked) ask('cardamom'); } }, {threshold: .6}).observe(wave);
+}
+
+// The line between the light and the dark screenshot
+
+const look = $('look'), showLook = () => $('shots').style.setProperty('--cut', look.value + '%');
+look.oninput = () => { look.dataset.used = 1; showLook(); };
+showLook();
+if (!calm) new IntersectionObserver((es, eye) => {
+  if (!es.at(-1).isIntersecting) return;
+  eye.disconnect();
+  const start = performance.now();
+  const tick = now => {
+    const s = clamp((now - start) / 1500);
+    if (look.dataset.used) return;
+    look.value = mix(96, 50, 1 - (1 - s) ** 4);
+    showLook();
+    if (s < 1) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}, {threshold: .35}).observe($('shots'));
+
+// Scroll scenes ease towards the scroll position instead of jumping to it.
+
+const through = (el, from, to) => {
+  const r = el.getBoundingClientRect(), y = (r.top + r.height / 2) / innerHeight;
+  return clamp((from - y) / (from - to));
+};
+const scenes = [
+  {el: $('read'), goal: () => through($('photo'), .84, .46), draw: readPhoto},
+  {el: $('cable'), goal: () => through($('cable'), .84, .48), draw: pullPlug},
+  {el: $('flow'), goal: () => { const r = $('steps').getBoundingClientRect(); return stageOf(clamp((innerHeight * .62 - r.top) / r.height * steps.length, 0, 2.999)); }, draw: p => { drawField(p); showStep(Math.floor(p)); }, rate: 11}
+];
+if (calm) {
+  readPhoto(1);
+  pullPlug(1);
+  readShades();
+  const eye = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { const p = stageAt[steps.indexOf(e.target) + 1] - .01; showStep(Math.floor(p)); drawField(p); } }), {rootMargin: '-55% 0px -44% 0px'});
+  steps.forEach(s => eye.observe(s));
+  showStep(0);
+} else {
+  let running = false, last = 0;
+  const frame = now => {
+    const dt = Math.min(.05, (now - last) / 1000);
+    last = now;
+    let moving = false;
+    for (const s of scenes) {
+      const r = s.el.getBoundingClientRect();
+      if (s.at !== undefined && (r.bottom < -200 || r.top > innerHeight + 200)) continue;
+      const goal = s.goal(), from = s.at ?? goal;
+      const next = Math.abs(goal - from) < .0008 ? goal : from + (goal - from) * (1 - Math.exp(-dt * (s.rate || 8)));
+      if (next !== goal) moving = true;
+      if (next !== s.at) s.draw(s.at = next);
+    }
+    running = moving;
+    if (moving) requestAnimationFrame(frame);
+  };
+  const wake = () => { if (!running) { running = true; last = performance.now(); requestAnimationFrame(frame); } };
+  addEventListener('scroll', wake, {passive: true});
+  addEventListener('resize', wake);
+  readShades();
+  wake();
+}
+
+// The nav underline follows the section in view.
+
+const links = [...document.querySelectorAll('nav .opt')], spot = $('spot');
+const follow = new IntersectionObserver(es => es.forEach(e => {
+  if (!e.isIntersecting) return;
+  const a = links.find(l => l.hash === '#' + ({hear: 'files', 'kinds-all': 'files'}[e.target.id] || e.target.id));
+  spot.style.opacity = a ? 1 : 0;
+  if (a) spot.style.transform = `translateX(${a.offsetLeft}px) scaleX(${a.offsetWidth / 100})`;
+}), {rootMargin: '-45% 0px -54% 0px'});
+document.querySelectorAll('main > section').forEach(s => follow.observe(s));
+
+// The file count runs up once, when it comes into view.
+
+if (!calm) {
+  const num = $('num'), show = n => { num.innerHTML = Math.round(n).toLocaleString('en-US').replace(',', '<s>,</s>'); };
+  show(0);
+  new IntersectionObserver((es, eye) => {
+    if (!es.at(-1).isIntersecting) return;
+    eye.disconnect();
+    const start = performance.now();
+    const tick = now => {
+      const part = clamp((now - start) / 2400);
+      show(49072 * (1 - (1 - part) ** 4));
+      if (part < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }, {threshold: .9, rootMargin: '0px 0px -8% 0px'}).observe(num);
+}
+
+if (!calm) {
+  const eye = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    e.target.classList.remove('wait');
+    eye.unobserve(e.target);
+  }), {rootMargin: '0px 0px -18% 0px'});
+  [...$('mem').children, $('eight'), $('race')].forEach(el => { el.classList.add('wait'); eye.observe(el); });
+}
+
+// Install
+
+const systems = {
+  Windows: ['python -m pip install --user pipx\npython -m pipx ensurepath', 'Skip this if you have it. For 64-bit Windows (x64). Reopen the terminal afterwards.'],
+  macOS: ['brew install pipx\npipx ensurepath', 'Skip this if you have it. For Apple silicon, and for Intel Macs with Python up to 3.13. Reopen the terminal afterwards.'],
+  Linux: ['sudo apt install pipx\npipx ensurepath', 'Skip this if you have it. For Ubuntu and Debian (x64); other systems have pipx in their package manager. Reopen the terminal afterwards.']
+};
+$('tabs').innerHTML = Object.keys(systems).map(s => `<button type="button">${s}</button>`).join('');
+const pick = name => {
+  [...$('tabs').children].forEach(b => b.setAttribute('aria-pressed', b.textContent === name));
+  [$('c-pipx').textContent, $('c-note').textContent] = systems[name];
+};
+$('tabs').onclick = e => { const b = e.target.closest('button'); if (b) pick(b.textContent); };
+const ua = navigator.userAgent;
+pick(/Mac|iPhone|iPad/.test(ua) ? 'macOS' : /Linux|X11/.test(ua) && !/Android/.test(ua) ? 'Linux' : 'Windows');
+$('speech').onchange = () => {
+  const on = $('speech').checked;
+  $('c-get').textContent = on ? 'pipx install "smartlex-search[audio]"' : 'pipx install smartlex-search';
+  $('speech').nextElementSibling.textContent = on ? 'Added. Turn it on in Settings after the first start' : 'Add speech search for audio and video';
+};
+document.querySelectorAll('.cmd button').forEach(b => b.onclick = async () => {
+  const code = b.previousElementSibling;
+  try { await navigator.clipboard.writeText(code.textContent); b.textContent = 'Copied'; }
+  catch { getSelection().selectAllChildren(code); b.textContent = 'Selected'; }
+  b.classList.add('ok');
+  setTimeout(() => { b.textContent = 'Copy'; b.classList.remove('ok'); }, 1600);
+});
+}
+</script>
+</body>
+</html>
