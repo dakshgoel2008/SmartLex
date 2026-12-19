@@ -505,12 +505,20 @@ class TestWatcherFaults(FaultTestCase):
         for i in range(20):
             self.watcher.notify_created_or_modified(self.write(f"new{i}.txt", "lychee"))
         self.watcher.debounce_seconds = 0
-        with mock.patch.object(watcher_module, "MAX_READ_SECONDS", 0):
+        read_file = self.watcher._index_file
+
+        def read_slowly(path):
+            time.sleep(0.02)  # Longer than one step of the Windows clock
+            return read_file(path)
+
+        with mock.patch.object(watcher_module, "MAX_READ_SECONDS", 0), mock.patch.object(
+            self.watcher, "_index_file", side_effect=read_slowly
+        ):
             self.assertLess(self.watcher.flush_ready_events(), 20)
             self.watcher.notify_deleted(gone)
             self.watcher.flush_ready_events()
         self.assertEqual(self.engine.search_paths("papaya"), [])
-        self.watcher.flush_ready_events()
+        self.watcher.flush_ready_events(force=True)
         self.assertEqual(len(self.engine.search_paths("lychee")), 20)
 
     def test_other_files_do_not_wait_for_images(self):

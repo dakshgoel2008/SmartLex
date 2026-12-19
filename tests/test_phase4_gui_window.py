@@ -154,10 +154,11 @@ class TestPhase4SearchWindow(unittest.TestCase):
         self.assertEqual(self.window.search_input.text(), "")
 
     def test_long_results_are_built_in_portions(self):
-        records = [(str(self.root / f"file{i}.txt"), 1, 1, f"hash{i}", "shared words") for i in range(50)]
-        for path, *_ in records:
-            Path(path).touch()
-        self.engine.add_documents_batch(records)
+        for i in range(50):
+            # Real contents, because the watcher may read the files during the test
+            path = self.root / f"file{i}.txt"
+            path.write_text("shared words", encoding="utf-8")
+            self.engine.add_or_update_document(str(path), "shared words")
         self._search("shared")
         result_list = self.window.result_list
         self.assertEqual(self.window.results_label.text(), "50 files match, best first")
