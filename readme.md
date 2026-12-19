@@ -6,18 +6,6 @@ https://github.com/user-attachments/assets/2f66ee2a-84ef-4162-ab95-8493c5e7e0b9
 
 <!-- /video -->
 
-**Find any file by the words inside it.**
-
-You remember what a file said, not what you called it. SmartLex searches inside everything on your computer:
-
-- **Documents:** PDFs, Word, Excel, PowerPoint, e-books, notes and code
-- **Photos:** the text in screenshots, receipts and pictures of whiteboards
-- **Recordings and videos:** the words people say, played from the second they were said
-
-It works offline on Windows, macOS and Linux. Your files are never uploaded or changed, and there is no account.
-
-It is also fast: on an ordinary laptop, searching 49,072 files takes about 8 milliseconds.
-
 ## Install
 
 You need Python 3.10 to 3.14 and [pipx](https://pipx.pypa.io).
