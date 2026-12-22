@@ -12,6 +12,17 @@ import wave
 from pathlib import Path
 from unittest import mock
 
+from media_samples import (
+    LYRICS,
+    MPEG_AUDIO,
+    described_text,
+    flac,
+    id3_frame,
+    id3_tag,
+    m4a,
+    text_frame,
+    vorbis_comments,
+)
 from smartlex.core import config, fast_speech, media_extractors, processor
 from smartlex.core.catalog import CatalogDB
 from smartlex.core.media_extractors import (
@@ -27,6 +38,14 @@ from smartlex.core.recording import RecordingPart
 from smartlex.core.watcher import RealTimeFileWatcher
 from smartlex.gui.file_actions import build_play_command
 from smartlex.gui.result_formatting import find_playback_start
+
+
+def write_song(path: Path, title: str, lyrics: str = "") -> Path:
+    frames = id3_frame(b"TIT2", text_frame(title))
+    if lyrics:
+        frames += id3_frame(b"USLT", described_text(lyrics))
+    path.write_bytes(id3_tag(frames) + MPEG_AUDIO)
+    return path
 
 
 def write_silent_wav(path: Path, seconds: int = 1) -> None:
@@ -520,6 +539,105 @@ class TestAsrCatalogStorage(AudioTestCase):
         catalog = CatalogDB(str(db_path))
         self.assertEqual(catalog.get_asr_engines(), {"/x.mp3": ""})
         self.assertIsNone(catalog.get_transcript("h", "whisper-small"))
+
+
+class TestSongsWithLyrics(AudioTestCase):
+    def test_song_with_lyrics_is_not_transcribed_and_needs_no_speech_model(self):
+        song = write_song(self.root / "harbour.mp3", "Harbour Song", LYRICS)
+
+        with mock.patch.object(processor, "prepare_asr_model", wraps=prepare_asr_model) as prepare:
+            self.sync([song])
+
+        prepare.assert_not_called()
+        self.assertEqual(self.transcribed, [])
+        self.assertEqual(self.search_paths("very last line zebra"), [str(song)])
+        self.assertEqual(self.engine.catalog.get_asr_engines(), {str(song): "custom"})
+
+    def test_speech_model_is_loaded_once_for_the_files_that_need_it(self):
+        song = write_song(self.root / "harbour.mp3", "Harbour Song", LYRICS)
+        first, second = self.make_wav("first"), self.make_wav("second", seconds=2)
+
+        with mock.patch.object(processor, "prepare_asr_model", wraps=prepare_asr_model) as prepare:
+            self.sync([song, first, second])
+
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(self.transcribed, [str(first), str(second)])
+
+
+class TestRecordingsReadAgain(AudioTestCase):
+    def test_recording_read_again_keeps_its_transcript(self):
+        wav = self.make_wav("meeting")
+        self.sync([wav])
+        os.utime(wav, (2_000_000_000, 2_000_000_000))  # saved again without changes
+
+        # Speech is turned off now, so the transcript could not be made again.
+        with mock.patch.object(processor, "get_asr_engine_id", return_value=""):
+            self.sync([wav])
+
+        self.assertEqual(self.search_paths("quarterly budget"), [str(wav)])
+        self.assertEqual(self.transcribed, [str(wav)])
+        self.assertEqual(self.engine.catalog.get_asr_engines(), {str(wav): "custom"})
+
+    def test_failed_model_load_is_not_blamed_on_the_recording(self):
+        wav = self.make_wav("meeting")
+        with mock.patch.object(processor, "get_asr_engine_id", return_value=""):
+            self.sync([wav])
+
+        class Crash(BaseException):
+            """Stands in for the sudden end of the process, such as when memory runs out."""
+
+        # After a real crash nothing would remove the notes about files being read.
+        with mock.patch.object(CatalogDB, "forget_interrupted_reads"):
+            with mock.patch.object(processor, "prepare_asr_model", side_effect=Crash), self.assertRaises(Crash):
+                self.sync([wav])
+            self.assertEqual(self.engine.catalog.get_interrupted_reads(), {})
+
+            with mock.patch.object(processor, "run_audio_asr", side_effect=Crash), self.assertRaises(Crash):
+                self.sync([wav])
+            self.assertEqual(self.engine.catalog.get_interrupted_reads(), {str(wav): 1})
+
+
+class TestUpdateFromOlderVersions(AudioTestCase):
+    """Versions before 2.3 misread many tags. After the update, those recordings are read once more."""
+
+    transcript = "[00:05] the quarterly budget was approved"
+
+    def save_as_before(self, path: Path, old_text: str) -> None:
+        """Saves the text an older version read, with the transcript it made."""
+        mtime_ns, file_size = CatalogDB.stat_file(str(path))
+        content_hash = CatalogDB.compute_file_hash(str(path))
+        self.engine.catalog.save_transcript(content_hash, "custom", self.transcript)
+        record = (str(path), mtime_ns, file_size, content_hash, f"{old_text}\n{self.transcript}")
+        self.engine.add_documents_batch([record], asr_engine="custom")
+
+    def test_recordings_with_misread_tags_are_read_again_without_transcribing(self):
+        song = self.root / "harbour.flac"
+        song.write_bytes(flac([(4, vorbis_comments([("TITLE", "Harbour Song"), ("LYRICS", LYRICS)]))]))
+        talk = self.root / "talk.m4a"
+        talk.write_bytes(m4a([(b"\xa9nam", "Board Talk")]))
+        clean = write_song(self.root / "clean.mp3", "Clean Song")
+        # Lyrics were cut at the first line, and a duration was taken for a place to play from.
+        self.save_as_before(song, "Title: Harbour Song\nLyrics: first line about the harbour")
+        self.save_as_before(talk, "Duration: [02:19]\nTitle: Board Talk")
+        self.save_as_before(clean, "Title: Clean Song")
+        conn = sqlite3.connect(self.engine.catalog.db_path)
+        conn.execute("PRAGMA user_version = 3")
+        conn.close()
+
+        with mock.patch.object(processor, "_extract_contents", wraps=processor._extract_contents) as extract:
+            self.sync([song, talk, clean])
+
+        self.assertEqual(sorted(call.args[0] for call in extract.call_args_list), [str(song), str(talk)])
+        self.assertEqual(self.transcribed, [])
+        self.assertEqual(self.search_paths("very last line zebra"), [str(song)])
+        self.assertEqual(self.search_paths("duration"), [])
+        # Lyrics are more accurate than a transcript of a song; the talk keeps its transcript.
+        self.assertEqual(sorted(self.search_paths("quarterly budget")), [str(clean), str(talk)])
+        self.assertEqual(set(self.engine.catalog.get_asr_engines().values()), {"custom"})
+
+        with mock.patch.object(processor, "_extract_contents", wraps=processor._extract_contents) as extract:
+            self.sync([song, talk, clean])
+        extract.assert_not_called()
 
 
 if __name__ == "__main__":

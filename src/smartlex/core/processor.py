@@ -8,16 +8,18 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from smartlex.core.catalog import CatalogDB
 from smartlex.core.config import load_config
+from smartlex.core.files import is_online_only
 from smartlex.core.keyword_extraction import extract_keywords
 from smartlex.core.logger import setup_logger
 from smartlex.core.media_extractors import (
     combine_image_text,
-    find_and_parse_sidecar_subtitles,
     get_asr_engine_id,
     get_ocr_engine_id,
     lower_thread_priority,
+    needs_transcript,
     prepare_asr_model,
     read_image_metadata,
+    read_tag_lines,
     retry_failed_asr_model,
     run_audio_asr,
     run_image_ocr,
@@ -51,6 +53,11 @@ _JOINED_LETTERS = re.compile("[\ufb00-\ufb06]")
 _SPLIT_BEFORE_2_3 = (
     (0x00A0, 0x00BF), (0x00D7, 0x00D7), (0x00F7, 0x00F7), (0x2000, 0x206F), (0x2190, 0x21FF),
     (0x2500, 0x27BF), (0x3000, 0x3011), (0xFEFF, 0xFEFF), (0xFF01, 0xFF65), (0x1F300, 0x1FAFF),
+)
+
+# Tag lines written before 2.3. A stored one that the tag reader does not write now was misread.
+_TAG_LINE_BEFORE_2_3 = re.compile(
+    r"(?:Title|Artist|AlbumArtist|Album|Year|Date|Genre|Comment|Description|Lyrics|Subtitle|Info|Duration): "
 )
 
 
@@ -93,6 +100,36 @@ def _keep_text_if_none_found(engine: SmartLexEngine, record: Record) -> Record:
     if text:
         return record
     return (path, mtime_ns, file_size, content_hash, engine.catalog.get_text_to_keep(path, content_hash))
+
+
+def _with_saved_transcript(engine: SmartLexEngine, record: Record, asr_engine: str) -> Tuple[Record, str]:
+    """A recording read again keeps its transcript by `asr_engine`, if its content did not change.
+    Returns the record and the speech engine to save with it ("" = transcribe it again).
+    """
+    path, mtime_ns, file_size, content_hash, text = record
+    if not needs_transcript(path):
+        return record, asr_engine
+    transcript = engine.catalog.get_transcript(content_hash, asr_engine)
+    if transcript is None:
+        return record, ""
+    text = "\n".join(part for part in (text, transcript) if part)
+    return (path, mtime_ns, file_size, content_hash, text), asr_engine
+
+
+def _save_contents(engine: SmartLexEngine, records: List[Record], asr_engines: Dict[str, str]) -> None:
+    """Saves files read by the content pass. `asr_engines` names the speech engine that read each
+    recording before, so it keeps its transcript and is not transcribed again.
+    """
+    by_asr_engine: Dict[str, List[Record]] = {}
+    for record in records:
+        path, asr_engine = record[0], ""
+        if not is_media_file(path):
+            record = _keep_text_if_none_found(engine, record)
+        elif asr_engines.get(path):
+            record, asr_engine = _with_saved_transcript(engine, record, asr_engines[path])
+        by_asr_engine.setdefault(asr_engine, []).append(record)
+    for asr_engine, group in by_asr_engine.items():
+        engine.add_documents_batch(group, asr_engine=asr_engine)
 
 
 def _name_only_record(engine: SmartLexEngine, path: str) -> Optional[Record]:
@@ -244,10 +281,11 @@ def _transcribe_media_record(
     path: str,
     asr_engine: str,
     should_cancel: Optional[Callable[[], bool]],
+    prepare_model: Callable[[], bool],
     on_progress: Optional[Callable[[float], None]] = None,
 ) -> Optional[Record]:
     """Builds the full record (tags, subtitles and transcript) for one audio or video file.
-    Returns None if the file is gone or the transcription did not finish.
+    Returns None if the file is gone, the speech model failed or the transcription did not finish.
     """
     stat_info = CatalogDB.stat_file(path)
     if stat_info is None:
@@ -262,13 +300,17 @@ def _transcribe_media_record(
         logger.error(f"Could not extract text from {path}: {e}")
         text = ""
 
-    # Subtitles or lyrics next to the file are more accurate than a transcript.
-    if find_and_parse_sidecar_subtitles(path):
+    # Lyrics or subtitles are more accurate than a transcript.
+    if not needs_transcript(path):
         return (path, mtime_ns, file_size, content_hash, text)
 
     transcript = engine.catalog.get_transcript(content_hash, asr_engine)
     if transcript is None:
-        transcript = run_audio_asr(path, should_cancel, on_progress)
+        # Loaded before the file is marked as being read, so a failed load is not blamed on it.
+        if not prepare_model():
+            return None
+        with engine.catalog.reading([path]):
+            transcript = run_audio_asr(path, should_cancel, on_progress)
         if transcript is None or get_asr_engine_id() != asr_engine:
             return None
         engine.catalog.save_transcript(content_hash, asr_engine, transcript)
@@ -308,15 +350,23 @@ def run_asr_pass(
     pending.sort(key=lambda path: (CatalogDB.stat_file(path) or (0, 0))[1])
 
     logger.info(f"Transcribing {len(pending)} audio/video file(s) with {asr_engine}.")
-    if progress_callback:
-        progress_callback("Preparing the speech model (downloaded once on first use)...")
     lower_thread_priority()
-    if not prepare_asr_model(should_cancel):
-        return 0
     if progress_callback:
         progress_callback(f"Transcribing audio: 0/{len(pending)} files...")
     crashes = engine.catalog.get_interrupted_reads()
     processed = 0
+    model_ready: Optional[bool] = None  # None until a file needs the model
+
+    def prepare_model() -> bool:
+        """Loads the model for the first file that needs it. Songs with lyrics and saved transcripts
+        need none, so a music library may never need the download.
+        """
+        nonlocal model_ready
+        if model_ready is None:
+            if progress_callback:
+                progress_callback("Preparing the speech model (downloaded once on first use)...")
+            model_ready = prepare_asr_model(should_cancel)
+        return model_ready
 
     def report_file_progress(fraction: float) -> None:
         if progress_callback:
@@ -331,10 +381,11 @@ def run_asr_pass(
         if crashes.get(path, 0) >= MAX_RECORDING_CRASHES:
             record = _name_only_record(engine, path)
         else:
-            with engine.catalog.reading([path]):
-                record = _transcribe_media_record(
-                    engine, path, asr_engine, should_cancel, report_file_progress
-                )
+            record = _transcribe_media_record(
+                engine, path, asr_engine, should_cancel, prepare_model, report_file_progress
+            )
+        if model_ready is False:
+            break  # cancelled, or the model could not be loaded; the reason is logged
         if get_asr_engine_id() != asr_engine:
             logger.warning("Speech engine changed during indexing; remaining files are left for the next sync.")
             break
@@ -352,10 +403,28 @@ def run_asr_pass(
     return processed
 
 
+def _tags_misread_before_2_3(path: str, read_text: Callable[[], str]) -> bool:
+    """True if the tag reader before 2.3 missed words in the tags of this recording, such as lyrics
+    after the first line, or wrote lines the tags do not hold, such as garbled UTF-16 text.
+    """
+    if is_online_only(path):
+        return False
+    tag_text = "\n".join(read_tag_lines(path)[0])
+    stored_text = read_text()
+    stored_words = set(tokenize_keywords(stored_text))
+    if any(word not in stored_words for word in tokenize_keywords(tag_text)):
+        return True
+    tag_lines = set(tag_text.splitlines())
+    stored_lines = stored_text.splitlines()
+    return any(_TAG_LINE_BEFORE_2_3.match(line) and line not in tag_lines for line in stored_lines)
+
+
 def _was_misread_by_old_version(path: str, version: int, read_text: Callable[[], str]) -> bool:
     """True if the reader `version` that read this file got its text wrong."""
-    if is_image_file(path) or is_media_file(path):
+    if is_image_file(path):
         return False
+    if is_media_file(path):
+        return version < 4 and _tags_misread_before_2_3(path, read_text)
     suffix = Path(path).suffix.lower()
     # Before 2.2, letters of Windows text files were lost and locked files were skipped forever.
     if version < 1 and (suffix in PLAIN_TEXT_EXTENSIONS or not read_text()):
@@ -441,6 +510,8 @@ def process_all_batches(
         total = len(to_index)
         done = 0
         crashes = engine.catalog.get_interrupted_reads()
+        has_media = any(is_media_file(path) for path in to_index)
+        asr_engines = engine.catalog.get_asr_engines(skip_unread=True) if has_media else {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             for batch in _plan_batches(to_index, crashes):
                 if cancelled():
@@ -451,9 +522,7 @@ def process_all_batches(
                 else:
                     with engine.catalog.reading(batch):
                         records = executor.map(_extract_contents, batch)
-                        engine.add_documents_batch(
-                            [_keep_text_if_none_found(engine, record) for record in records if record]
-                        )
+                        _save_contents(engine, [record for record in records if record], asr_engines)
 
                 done += len(batch)
                 if progress_callback:

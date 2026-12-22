@@ -22,8 +22,8 @@ HASH_SAMPLES = 8
 HASH_SAMPLE_BYTES = 1024 * 1024
 
 # Raise this when files that did not change must be read or indexed again after an update.
-# 1 is SmartLex 2.2, 3 is 2.3.
-READER_VERSION = 3
+# 1 is SmartLex 2.2, 4 is 2.3.
+READER_VERSION = 4
 
 
 def is_damage(error: Exception) -> bool:
@@ -439,10 +439,11 @@ class CatalogDB:
         with self._connect() as conn:
             return dict(conn.execute("SELECT path, ocr_engine FROM documents").fetchall())
 
-    def get_asr_engines(self) -> Dict[str, str]:
-        """Returns {path: asr_engine} for every cataloged file."""
+    def get_asr_engines(self, skip_unread: bool = False) -> Dict[str, str]:
+        """Returns {path: asr_engine} for every cataloged file, or only those the speech pass read."""
         with self._connect() as conn:
-            return dict(conn.execute("SELECT path, asr_engine FROM documents").fetchall())
+            query = "SELECT path, asr_engine FROM documents" + (" WHERE asr_engine != ''" if skip_unread else "")
+            return dict(conn.execute(query).fetchall())
 
     def get_transcript(self, content_hash: str, asr_engine: str) -> Optional[str]:
         """Returns the stored transcript, or None if this content was never transcribed.

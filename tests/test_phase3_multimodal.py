@@ -14,6 +14,7 @@ from unittest import mock
 from PIL import Image, PngImagePlugin
 
 import smartlex
+from media_samples import m4a
 from smartlex.core import text_extraction
 from smartlex.core.media_extractors import (
     register_asr_backend,
@@ -196,23 +197,7 @@ class TestPhase3Multimodal(unittest.TestCase):
             wf.writeframes(b"\x00\x00\x00\x00" * 16000)  # 1 second stereo 16kHz
 
     def _create_sample_mp4_with_srt(self, mp4_path: Path, srt_path: Path) -> None:
-        # Build minimal MP4 with mvhd (150 seconds = 02:30) and ©nam title atom
-        mvhd_payload = (
-            b"\x00\x00\x00\x00"  # version 0 + flags
-            + struct.pack(">IIII", 0, 0, 1000, 150000)  # timescale=1000, duration=150000 (150s)
-            + b"\x00" * 16
-        )
-        mvhd_atom = struct.pack(">I", 8 + len(mvhd_payload)) + b"mvhd" + mvhd_payload
-
-        title_bytes = b"Autonomous Robotics Field Test"
-        data_atom = (
-            struct.pack(">I", 16 + len(title_bytes))
-            + b"data"
-            + b"\x00\x00\x00\x01\x00\x00\x00\x00"
-            + title_bytes
-        )
-        nam_atom = struct.pack(">I", 8 + len(data_atom)) + b"\xa9nam" + data_atom
-        mp4_path.write_bytes(b"\x00\x00\x00\x14ftypisom" + mvhd_atom + nam_atom)
+        mp4_path.write_bytes(m4a([(b"\xa9nam", "Autonomous Robotics Field Test")]))
 
         srt_content = """1
 00:00:12,000 --> 00:00:16,500
@@ -318,6 +303,9 @@ Obstacle avoidance trajectory converged using reinforcement learning.
         self._create_sample_mp4_with_srt(mp4_path, srt_path)
 
         process_files_parallel([str(mp4_path)], engine=self.engine)
+
+        title_hits = self.engine.search("autonomous robotics")
+        self.assertEqual([hit["path"] for hit in title_hits], [str(mp4_path)])
 
         # Search for spoken subtitle line at 02:18
         hits = self.engine.search("obstacle avoidance reinforcement learning")

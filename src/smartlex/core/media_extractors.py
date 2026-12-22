@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 import xml.etree.ElementTree as ET
 import zipfile
@@ -24,6 +25,7 @@ from smartlex.core import fast_speech
 from smartlex.core.config import FAST_SPEECH, load_config
 from smartlex.core.files import decode_text
 from smartlex.core.logger import setup_logger
+from smartlex.core.media_tags import read_media_tags
 from smartlex.core.recording import get_duration, is_damaged_file, read_parts
 from smartlex.core.speech_models import load_whisper
 
@@ -776,24 +778,37 @@ def _parse_timecode_to_seconds(tc: str) -> Optional[float]:
     return None
 
 
+# Minutes, seconds and hundredths, as in "[01:23.45]"
+_LRC_TIME_TEXT = r"\d{1,3}:\d{2}(?:\.\d{1,3})?"
+_LRC_TIME = re.compile(rf"\[({_LRC_TIME_TEXT})\]")
+# An LRC line starts with one or more times: "[00:12.00][01:30.00] chorus line".
+_LRC_LINE = re.compile(rf"^((?:\[{_LRC_TIME_TEXT}\]\s*)+)(.*)$")
+# Enhanced LRC also marks the time of each word: "<00:12.34>".
+_LRC_WORD_TIME = re.compile(rf"<{_LRC_TIME_TEXT}>")
+
+
+def parse_lrc(raw_content: str) -> str:
+    """Converts LRC lyrics into `[MM:SS] text` lines in time order, or "" if they are not LRC."""
+    entries: List[Tuple[float, str]] = []
+    for line in raw_content.splitlines():
+        match = _LRC_LINE.match(line.replace("\ufeff", "").strip())
+        if not match:
+            continue
+        lyric = " ".join(_LRC_WORD_TIME.sub(" ", match.group(2)).split())
+        if lyric:
+            for time_text in _LRC_TIME.findall(match.group(1)):
+                entries.append((_parse_timecode_to_seconds(time_text), lyric))
+    entries.sort(key=lambda entry: entry[0])
+    return "\n".join(f"{format_timestamp(seconds)} {lyric}" for seconds, lyric in entries)
+
+
 def parse_subtitle_text(raw_content: str) -> str:
     """Converts SRT, WebVTT or LRC content into `[MM:SS] text` lines."""
+    lyrics = parse_lrc(raw_content)
+    if lyrics:
+        return lyrics
     lines = raw_content.splitlines()
     entries: List[str] = []
-
-    # Check for LRC format: `[01:23.45] Lyric line`
-    lrc_pattern = re.compile(r"^\[(\d{1,2}:\d{2}(?:\.\d{1,3})?)\](.*)$")
-    lrc_matches = 0
-    for line in lines:
-        m = lrc_pattern.match(line.strip())
-        if m:
-            secs = _parse_timecode_to_seconds(m.group(1))
-            lyric = m.group(2).strip()
-            if secs is not None and lyric:
-                entries.append(f"{format_timestamp(secs)} {lyric}")
-                lrc_matches += 1
-    if lrc_matches > 0:
-        return "\n".join(entries)
 
     # SRT / WebVTT timecode arrow pattern: `00:01:15,000 --> 00:01:18,500` or `01:15.000 --> 01:18.500`
     arrow_pattern = re.compile(
@@ -846,11 +861,37 @@ def read_subtitle_file(file_path: str) -> str:
         return parse_subtitle_text(decode_text(f.read(MAX_SUBTITLE_BYTES)))
 
 
+SUBTITLE_SUFFIXES = (".srt", ".vtt", ".lrc")
+# A folder listing is kept this long. Folders changed just now are listed every time,
+# as some drives store change times to the second or do not update them.
+_FOLDER_LISTING_SECONDS = 30
+_RECENT_CHANGE_NS = 3_000_000_000
+
+
+def _list_subtitle_names(folder: str) -> Tuple[str, ...]:
+    with os.scandir(folder) as entries:
+        return tuple(entry.name for entry in entries if entry.name.lower().endswith(SUBTITLE_SUFFIXES))
+
+
+@lru_cache(maxsize=16)
+def _cached_subtitle_names(folder: str, _change_time_ns: int, _period: int) -> Tuple[str, ...]:
+    return _list_subtitle_names(folder)
+
+
+def _subtitle_names(folder: str) -> Tuple[str, ...]:
+    """Lists a folder once for all recordings in it; once for each took minutes in music folders."""
+    try:
+        change_time_ns = os.stat(folder).st_mtime_ns
+        if time.time_ns() - change_time_ns < _RECENT_CHANGE_NS:
+            return _list_subtitle_names(folder)
+        period = int(time.monotonic() // _FOLDER_LISTING_SECONDS)
+        return _cached_subtitle_names(folder, change_time_ns, period)
+    except OSError:
+        return ()
+
+
 def find_and_parse_sidecar_subtitles(media_path: str) -> str:
-    """
-    Looks for adjacent subtitle/transcript files matching a media file:
-      e.g. `lecture.mp4` -> `lecture.srt`, `lecture.vtt`, `lecture.en.srt`, `lecture.lrc`
-    """
+    """Reads subtitles or lyrics next to a recording: `talk.srt`, `talk.vtt`, `talk.lrc` or `talk.en.srt`."""
     p = Path(media_path)
     parent = p.parent
     stem = p.stem
@@ -858,24 +899,11 @@ def find_and_parse_sidecar_subtitles(media_path: str) -> str:
     if not parent.is_dir():
         return ""
 
-    candidates: List[Path] = []
-    for ext in (".srt", ".vtt", ".lrc"):
-        direct = parent / f"{stem}{ext}"
-        if direct.is_file():
-            candidates.append(direct)
-
-    # Also match language-tagged sidecars like `video.en.srt` or `video.eng.vtt`
-    try:
-        for item in sorted(parent.iterdir()):
-            if (
-                item.is_file()
-                and item not in candidates
-                and item.name.startswith(f"{stem}.")
-                and item.suffix.lower() in (".srt", ".vtt", ".lrc")
-            ):
-                candidates.append(item)
-    except OSError:
-        pass
+    candidates = [parent / f"{stem}{ext}" for ext in SUBTITLE_SUFFIXES]
+    candidates = [path for path in candidates if path.is_file()]
+    # Also language-tagged ones such as `talk.en.srt`
+    tagged = sorted(parent / name for name in _subtitle_names(str(parent)) if name.startswith(f"{stem}."))
+    candidates += [item for item in tagged if item not in candidates and item.is_file()]
 
     parsed_chunks: List[str] = []
     for cand in candidates:
@@ -887,122 +915,6 @@ def find_and_parse_sidecar_subtitles(media_path: str) -> str:
             pass
 
     return "\n".join(parsed_chunks)
-
-
-def _parse_id3_tags(data: bytes) -> List[str]:
-    """
-    Pure-Python binary parser for ID3v2.2, ID3v2.3, ID3v2.4 headers and ID3v1 trailers.
-    Extracts Title, Artist, Album, Year, Genre, Comment, and Unsynced Lyrics/Transcripts.
-    """
-    tags: List[str] = []
-
-    # 1. Check ID3v2 header at start of data
-    if len(data) >= 10 and data[:3] == b"ID3":
-        version_major = data[3]
-        # Synchsafe 28-bit integer size
-        tag_size = (
-            ((data[6] & 0x7F) << 21)
-            | ((data[7] & 0x7F) << 14)
-            | ((data[8] & 0x7F) << 7)
-            | (data[9] & 0x7F)
-        )
-        end_pos = min(len(data), 10 + tag_size)
-        pos = 10
-
-        frame_labels = {
-            "TIT2": "Title",
-            "TT2": "Title",
-            "TPE1": "Artist",
-            "TP1": "Artist",
-            "TPE2": "AlbumArtist",
-            "TALB": "Album",
-            "TAL": "Album",
-            "TYER": "Year",
-            "TDRC": "Date",
-            "TCON": "Genre",
-            "COMM": "Comment",
-            "COM": "Comment",
-            "USLT": "Lyrics",
-            "SYLT": "Lyrics",
-            "TIT3": "Subtitle",
-            "TXXX": "Info",
-        }
-
-        while pos + 10 <= end_pos:
-            if version_major == 2:
-                frame_id = data[pos : pos + 3].decode("latin-1", errors="ignore")
-                frame_size = int.from_bytes(data[pos + 3 : pos + 6], "big")
-                header_len = 6
-            else:
-                frame_id = data[pos : pos + 4].decode("latin-1", errors="ignore")
-                raw_sz = data[pos + 4 : pos + 8]
-                if version_major == 4:
-                    frame_size = (
-                        ((raw_sz[0] & 0x7F) << 21)
-                        | ((raw_sz[1] & 0x7F) << 14)
-                        | ((raw_sz[2] & 0x7F) << 7)
-                        | (raw_sz[3] & 0x7F)
-                    )
-                else:
-                    frame_size = int.from_bytes(raw_sz, "big")
-                header_len = 10
-
-            if not frame_id.strip("\x00") or frame_size <= 0 or pos + header_len + frame_size > end_pos:
-                break
-
-            payload = data[pos + header_len : pos + header_len + frame_size]
-            pos += header_len + frame_size
-
-            if frame_id in frame_labels and len(payload) > 1:
-                encoding_byte = payload[0]
-                content_bytes = payload[1:]
-
-                # COMM and USLT have a 3-byte language code + null-terminated short descriptor
-                if frame_id in ("COMM", "COM", "USLT") and len(content_bytes) > 4:
-                    content_bytes = content_bytes[3:]
-                    if encoding_byte in (0, 3):
-                        sep = content_bytes.find(b"\x00")
-                        if sep != -1:
-                            content_bytes = content_bytes[sep + 1 :]
-                    elif encoding_byte in (1, 2):
-                        sep = content_bytes.find(b"\x00\x00")
-                        if sep != -1:
-                            content_bytes = content_bytes[sep + 2 :]
-
-                if encoding_byte == 0:
-                    text = content_bytes.decode("latin-1", errors="ignore")
-                elif encoding_byte == 1:
-                    text = content_bytes.decode("utf-16", errors="ignore")
-                elif encoding_byte == 2:
-                    text = content_bytes.decode("utf-16-be", errors="ignore")
-                else:
-                    text = content_bytes.decode("utf-8", errors="ignore")
-
-                text = text.replace("\x00", " ").strip()
-                if text:
-                    tags.append(f"{frame_labels[frame_id]}: {text}")
-
-    # 2. Check ID3v1 128-byte trailer at end of file
-    if len(data) >= 128 and data[-128:-125] == b"TAG":
-        v1 = data[-128:]
-        title = v1[3:33].decode("latin-1", errors="ignore").rstrip("\x00").strip()
-        artist = v1[33:63].decode("latin-1", errors="ignore").rstrip("\x00").strip()
-        album = v1[63:93].decode("latin-1", errors="ignore").rstrip("\x00").strip()
-        year = v1[93:97].decode("latin-1", errors="ignore").rstrip("\x00").strip()
-        comment = v1[97:125].decode("latin-1", errors="ignore").rstrip("\x00").strip()
-        for label, val in [
-            ("Title", title),
-            ("Artist", artist),
-            ("Album", album),
-            ("Year", year),
-            ("Comment", comment),
-        ]:
-            if val:
-                entry = f"{label}: {val}"
-                if entry not in tags:
-                    tags.append(entry)
-
-    return tags
 
 
 def _parse_wav_metadata(file_path: str) -> List[str]:
@@ -1055,84 +967,22 @@ def _parse_wav_metadata(file_path: str) -> List[str]:
     return info
 
 
-def _parse_mp4_atoms(file_path: str) -> Tuple[List[str], List[str]]:
-    """Reads MP4/M4A/MOV metadata and embedded subtitles. Returns (metadata_lines, subtitle_lines)."""
-    meta_lines: List[str] = []
-    sub_lines: List[str] = []
-
-    try:
-        file_size = os.path.getsize(file_path)
-        with open(file_path, "rb") as f:
-            # Read first 512KB and last 256KB (in case `moov` atom is at the end of the MP4)
-            head = f.read(min(file_size, 512 * 1024))
-            tail = b""
-            if file_size > 512 * 1024:
-                f.seek(max(512 * 1024, file_size - 256 * 1024))
-                tail = f.read()
-        buf = head + tail
-
-        # 1. Extract duration from `mvhd` atom if present
-        mvhd_idx = buf.find(b"mvhd")
-        if mvhd_idx != -1 and mvhd_idx + 24 <= len(buf):
-            version = buf[mvhd_idx + 4]
-            if version == 0 and mvhd_idx + 24 <= len(buf):
-                timescale, duration = struct.unpack(">II", buf[mvhd_idx + 16 : mvhd_idx + 24])
-                if timescale > 0:
-                    secs = duration / float(timescale)
-                    meta_lines.append(f"Duration: {format_timestamp(secs)}")
-            elif version == 1 and mvhd_idx + 32 <= len(buf):
-                timescale, duration = struct.unpack(">IQ", buf[mvhd_idx + 24 : mvhd_idx + 32])
-                if timescale > 0:
-                    secs = duration / float(timescale)
-                    meta_lines.append(f"Duration: {format_timestamp(secs)}")
-
-        # 2. Extract iTunes/MP4 `data` atoms inside `©nam`, `©ART`, `©alb`, `©cmt`, `desc`
-        atom_tags = {
-            b"\xa9nam": "Title",
-            b"\xa9ART": "Artist",
-            b"\xa9alb": "Album",
-            b"\xa9cmt": "Comment",
-            b"\xa9day": "Year",
-            b"\xa9gen": "Genre",
-            b"desc": "Description",
-            b"\xa9lyr": "Lyrics",
-        }
-        for marker, label in atom_tags.items():
-            idx = buf.find(marker)
-            if idx != -1:
-                data_idx = buf.find(b"data", idx, min(len(buf), idx + 256))
-                if data_idx != -1 and data_idx >= 4 and data_idx + 12 <= len(buf):
-                    data_size = struct.unpack(">I", buf[data_idx - 4 : data_idx])[0]
-                    if 16 < data_size < 16384 and data_idx - 4 + data_size <= len(buf):
-                        payload = buf[data_idx + 12 : data_idx - 4 + data_size]
-                        text = payload.decode("utf-8", errors="ignore").strip("\x00").strip()
-                        if text:
-                            meta_lines.append(f"{label}: {text}")
-
-    except OSError:
-        pass
-
-    return meta_lines, sub_lines
+def read_tag_lines(file_path: str) -> Tuple[List[str], bool]:
+    """The tags of an audio or video file as "Label: value" lines, and whether they hold lyrics.
+    Timed lyrics become "[MM:SS] text" lines.
+    """
+    lines = _parse_wav_metadata(file_path) if file_path.lower().endswith(".wav") else []
+    tags = read_media_tags(file_path)
+    lines.extend(f"{label}: {value}" for label, value in tags.fields)
+    lines.extend(f"{format_timestamp(seconds)} {text}" for seconds, text in tags.timed_lyrics)
+    lines.extend(parse_lrc(lyrics) or f"Lyrics: {lyrics}" for lyrics in tags.lyrics)
+    return lines, bool(tags.lyrics or tags.timed_lyrics)
 
 
-def _parse_vorbis_comments(file_path: str) -> List[str]:
-    """Extracts `KEY=VALUE` Vorbis comments from `.flac`, `.ogg`, and `.opus` files."""
-    tags: List[str] = []
-    try:
-        with open(file_path, "rb") as f:
-            raw = f.read(128 * 1024)
-        pattern = re.compile(
-            rb"(TITLE|ARTIST|ALBUM|COMMENT|DESCRIPTION|LYRICS|GENRE|DATE)=([^\x00-\x1f]{1,2000})",
-            re.IGNORECASE,
-        )
-        for m in pattern.finditer(raw):
-            k = m.group(1).decode("ascii", errors="ignore").title()
-            v = m.group(2).decode("utf-8", errors="ignore").strip()
-            if v:
-                tags.append(f"{k}: {v}")
-    except OSError:
-        pass
-    return tags
+def needs_transcript(file_path: str) -> bool:
+    """False when lyrics in the file or subtitles next to it already give the words of a recording."""
+    tags = read_media_tags(file_path)
+    return not (tags.lyrics or tags.timed_lyrics or find_and_parse_sidecar_subtitles(file_path))
 
 
 # Speech-to-text runs as a separate background pass after OCR (see processor.run_asr_pass).
@@ -1362,38 +1212,14 @@ def run_audio_asr(
 
 def extract_text_audio(file_path: str, include_asr: bool = True) -> str:
     """Audio tags and sidecar transcripts, or speech-to-text when `include_asr` and there are none."""
-    ext = Path(file_path).suffix.lower()
-    parts: List[str] = []
-
-    if ext == ".wav":
-        parts.extend(_parse_wav_metadata(file_path))
-
-    # Check ID3 tags (common in .mp3 and sometimes .wav/.flac)
-    try:
-        file_size = os.path.getsize(file_path)
-        with open(file_path, "rb") as f:
-            head = f.read(min(file_size, 256 * 1024))
-            tail = b""
-            if file_size > 128:
-                f.seek(max(0, file_size - 128))
-                tail = f.read(128)
-        id3_tags = _parse_id3_tags(head + tail)
-        parts.extend(id3_tags)
-    except OSError:
-        pass
-
-    if ext in (".flac", ".ogg", ".opus"):
-        parts.extend(_parse_vorbis_comments(file_path))
-    elif ext in (".m4a", ".aac", ".mp4"):
-        mp4_meta, _ = _parse_mp4_atoms(file_path)
-        parts.extend(mp4_meta)
+    parts, has_lyrics = read_tag_lines(file_path)
 
     # Sidecar transcript / lyrics (.srt, .vtt, .lrc)
     sidecar_subs = find_and_parse_sidecar_subtitles(file_path)
     if sidecar_subs:
         parts.append(sidecar_subs)
 
-    if include_asr and not sidecar_subs:
+    if include_asr and not sidecar_subs and not has_lyrics:
         asr_text = run_audio_asr(file_path)
         if asr_text:
             parts.append(asr_text)
@@ -1406,11 +1232,9 @@ def extract_text_video(file_path: str, include_asr: bool = True) -> str:
     ext = Path(file_path).suffix.lower()
     parts: List[str] = [f"[Video {ext.lstrip('.').upper()}]"]
 
-    # 1. Container metadata (MP4/MOV atoms)
-    if ext in (".mp4", ".mov", ".m4v"):
-        mp4_meta, mp4_subs = _parse_mp4_atoms(file_path)
-        parts.extend(mp4_meta)
-        parts.extend(mp4_subs)
+    # 1. Tags inside the file, such as the title and lyrics
+    tag_lines, has_lyrics = read_tag_lines(file_path)
+    parts.extend(tag_lines)
 
     # 2. Extract embedded subtitle track via `ffmpeg` if installed
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1437,7 +1261,7 @@ def extract_text_video(file_path: str, include_asr: bool = True) -> str:
     if sidecar_subs:
         parts.append(sidecar_subs)
 
-    if include_asr and not sidecar_subs:
+    if include_asr and not sidecar_subs and not has_lyrics:
         asr_text = run_audio_asr(file_path)
         if asr_text:
             parts.append(asr_text)
