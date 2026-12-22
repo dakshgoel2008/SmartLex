@@ -47,6 +47,7 @@ mark{background:var(--hl);color:#15140f;padding:0 .12em;border-radius:3px}
 .band{padding-block:clamp(64px,9vw,112px)}
 .lead{color:var(--muted);font-size:clamp(17px,1.6vw,20px);max-width:36em}
 .head{display:grid;gap:14px;margin-bottom:clamp(36px,5vw,56px)}
+.lead.wide{max-width:none}
 
 nav{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
 nav .wrap{display:flex;align-items:center;gap:28px;height:64px}
@@ -177,10 +178,9 @@ footer .links a:hover{color:var(--ink)}
   <div class="wrap">
     <div class="head">
       <h2>It searches what is inside, not just the name</h2>
-      <p class="lead">You remember what a file said, not what you called it. Type those words and SmartLex shows the exact line.</p>
+      <p class="lead wide">You remember what a file said, not what you called it. SmartLex finds it by those words.</p>
     </div>
     <div class="cols" id="cols"></div>
-    <p class="note">Example files.</p>
   </div>
 </section>
 
@@ -249,7 +249,7 @@ footer .links a:hover{color:var(--ink)}
   const features = [
     ['Documents and code', 'PDFs, Word, Excel, PowerPoint, e-books, notes and code.',
       'document(3).pdf', 'Page 1', '<mark>Car insurance</mark> certificate. This policy is valid until 30 June 2027.'],
-    ['Photos and screenshots', 'The text in receipts, screenshots and whiteboard photos is read once and saved.',
+    ['Photos and screenshots', 'The text in receipts, screenshots and whiteboard photos.',
       'IMG_2093.jpg', 'Photo', 'PINE CABIN. <mark>Wifi</mark> CabinGuest. <mark>Password</mark> pinecone42.'],
     ['Recordings and videos', 'Words people say, with the second they said it. Play straight from there.',
       'Recording (14).m4a', '08:31', 'Two spoons of <mark>cardamom</mark>. Your grandfather always said three.']
