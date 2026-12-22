@@ -30,9 +30,8 @@ classifiers = [
 dependencies = [
     "PyQt5>=5.15.9",
     "Pillow>=10.0.0",
-    # PyMuPDF 2 has no Intel Mac package, so pip would compile it there for a very long time.
-    "PyMuPDF>=1.23.8; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "PyMuPDF>=1.23.8,<2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    # Newer versions need macOS 13, so pip installs an older one on macOS 11 and 12.
+    "pypdfium2>=5.7.1,<6",
     # Older versions miss edits in folders that were moved in. 7 needs Python 3.11.
     "watchdog>=7.1; python_version >= '3.11'",
     "watchdog>=3.0.0; python_version < '3.11'",

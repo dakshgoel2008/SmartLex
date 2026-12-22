@@ -1,3 +1,4 @@
+import atexit
 import shutil
 import subprocess
 import tempfile
@@ -23,19 +24,32 @@ from smartlex.core.media_extractors import (
 
 logger = setup_logger(__name__)
 
-# Optional PyMuPDF import (falls back to system `pdftotext` if not installed)
-try:
-    import pymupdf as fitz  # PyMuPDF >= 1.24 (avoids `import fitz` deprecation warning)
-except ImportError:
-    try:
-        import fitz  # Legacy PyMuPDF
-    except ImportError:
-        fitz = None
-
-if fitz is not None:
-    fitz.TOOLS.mupdf_display_errors(False)
-# PyMuPDF can crash the whole app when two threads use it at the same time.
+# PDFium crashes when two threads use it at the same time, so every call holds this lock.
 _pdf_lock = threading.Lock()
+_exit_wait_registered = False
+_pdf_reading_stopped = False
+
+
+def _stop_pdf_reading_at_exit():
+    """Waits up to 10 s for a PDF being read, then keeps the lock so no thread starts another."""
+    global _pdf_reading_stopped
+    if not _pdf_reading_stopped:
+        _pdf_reading_stopped = True
+        _pdf_lock.acquire(timeout=10)
+
+
+try:
+    import pypdfium2
+except ImportError:
+    pypdfium2 = None
+else:
+    # At exit, pypdfium2 frees PDFium. Registered after its import, this runs before that.
+    atexit.register(_stop_pdf_reading_at_exit)
+
+# PDFium ends lines with CRLF and joins a word broken at a line end with U+FFFE. Other
+# control characters would show up as boxes in result previews.
+_PDF_TEXT_FIXES = {code: " " for code in range(32) if chr(code) not in "\t\n"}
+_PDF_TEXT_FIXES.update({ord("\r"): "\n", 0xFFFE: "-"})
 
 
 def _ocr_scanned_pdf_pages(file_path: str, max_pages: int = 10) -> str:
@@ -77,21 +91,57 @@ def _ocr_scanned_pdf_pages(file_path: str, max_pages: int = 10) -> str:
     return "\n".join(ocr_pages)
 
 
+def _read_pdf_page(pdf, index: int) -> str:
+    page = pdf[index]
+    try:
+        text_page = page.get_textpage()
+        try:
+            return text_page.get_text_range()
+        finally:
+            text_page.close()
+    finally:
+        page.close()
+
+
+def _read_pdf_pages(file_path: str) -> list:
+    """Text of each page. A page that cannot be read is left empty."""
+    global _exit_wait_registered
+    pages = []
+    # Python opens the file, so any path that Python can open works on every system.
+    with open(file_path, "rb") as handle, _pdf_lock:
+        pdf = pypdfium2.PdfDocument(handle)
+        if not _exit_wait_registered:
+            # At exit, pypdfium2 also closes PDFs that are still open, through a hook that its
+            # first PDF registers. Registered after that, this runs before it.
+            atexit.register(_stop_pdf_reading_at_exit)
+            _exit_wait_registered = True
+        try:
+            for index in range(len(pdf)):
+                try:
+                    pages.append(_read_pdf_page(pdf, index))
+                except Exception as e:
+                    logger.debug(f"Could not read page {index + 1} of {file_path}: {e}")
+                    pages.append("")
+        finally:
+            pdf.close()
+    return pages
+
+
 def extract_text_pdf(file_path: str) -> str:
     """Extracts PDF text with `[Page N]` markers, falling back to pdftotext, then OCR."""
-    if fitz is not None:
-        pages_text = []
+    if pypdfium2 is not None:
         try:
-            with _pdf_lock, fitz.open(file_path) as pdf_document:
-                for page_num, page in enumerate(pdf_document, start=1):
-                    page_str = page.get_text()
-                    if page_str and page_str.strip():
-                        pages_text.append(f"[Page {page_num}] {page_str.strip()}")
+            pages = _read_pdf_pages(file_path)
         except Exception as e:
             logger.error(f"Error reading PDF {file_path}: {e}")
-        result = "\n".join(pages_text)
-        if result.strip():
-            return result
+            pages = []
+        pages_text = []
+        for page_num, page_str in enumerate(pages, start=1):
+            page_str = page_str.replace("\r\n", "\n").translate(_PDF_TEXT_FIXES).strip()
+            if page_str:
+                pages_text.append(f"[Page {page_num}] {page_str}")
+        if pages_text:
+            return "\n".join(pages_text)
 
     # Fallback: use `pdftotext` CLI if installed on the system
     pdftotext_bin = shutil.which("pdftotext")

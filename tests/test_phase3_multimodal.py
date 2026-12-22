@@ -1,18 +1,54 @@
+import concurrent.futures
+import os
 import struct
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 import wave
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image, PngImagePlugin
 
+import smartlex
+from smartlex.core import text_extraction
 from smartlex.core.media_extractors import (
     register_asr_backend,
     register_ocr_backend,
 )
 from smartlex.core.native_engine import SmartLexEngine
 from smartlex.core.processor import process_files_parallel
+from smartlex.core.text_extraction import extract_text_pdf
+
+
+def write_pdf(path: Path, pages) -> None:
+    """Writes a small PDF in Helvetica. Each item of `pages` is the list of lines on that page."""
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    page_objects = []
+    for lines in pages:
+        stream = "BT /F1 12 Tf 72 720 Td " + "".join(f"({line}) Tj 0 -16 Td " for line in lines) + "ET"
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+        objects.append(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {len(objects)} 0 R >>"
+        )
+        page_objects.append(len(objects))
+    kids = " ".join(f"{number} 0 R" for number in page_objects)
+    objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_objects)} >>"
+
+    data = b"%PDF-1.4\n"
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(data))
+        data += f"{number} 0 obj\n{body}\nendobj\n".encode("latin-1")
+    xref_start = len(data)
+    data += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    data += "".join(f"{offset:010d} 00000 n \n" for offset in offsets).encode()
+    data += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n".encode()
+    path.write_bytes(data)
 
 
 class TestPhase3Multimodal(unittest.TestCase):
@@ -330,6 +366,109 @@ Obstacle avoidance trajectory converged using reinforcement learning.
 
         slide_hits = self.engine.search("type:slide")
         self.assertEqual([h["path"] for h in slide_hits], [str(pptx_path)])
+
+
+class TestPdfExtraction(unittest.TestCase):
+    """PDF text, damaged PDFs, many threads at once, and exiting while a PDF is being read."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        # Tests the PDF library alone, without the pdftotext and OCR fallbacks.
+        no_tools = mock.patch("smartlex.core.text_extraction.shutil.which", return_value=None)
+        no_tools.start()
+        self.addCleanup(no_tools.stop)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_1_pages_hyphens_and_unusual_names(self):
+        path = self.root / "résumé 日本.pdf"
+        write_pdf(path, [["Quarterly budget review", "second line"], [], ["infor-", "mation retrieval"], [r"alpha\004beta"]])
+
+        # A blank page gets no marker, a word broken at a line end keeps its hyphen,
+        # and control characters become spaces.
+        self.assertEqual(
+            extract_text_pdf(str(path)),
+            "[Page 1] Quarterly budget review\nsecond line\n"
+            "[Page 3] infor-mation retrieval\n[Page 4] alpha beta",
+        )
+
+        engine = SmartLexEngine(index_file=str(self.root / "pdf.slex"), catalog_file=str(self.root / "pdf.db"))
+        process_files_parallel([str(path)], engine=engine)
+        self.assertEqual([hit["path"] for hit in engine.search("quarterly budget")], [str(path)])
+        self.assertEqual([hit["path"] for hit in engine.search("retrieval")], [str(path)])
+
+    def test_2_damaged_pdfs_give_no_text(self):
+        good = self.root / "good.pdf"
+        write_pdf(good, [["some text"]])
+        (self.root / "empty.pdf").write_bytes(b"")
+        (self.root / "noise.pdf").write_bytes(bytes(range(256)) * 20)
+        (self.root / "picture.pdf").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(100))
+        (self.root / "cut_off.pdf").write_bytes(good.read_bytes()[:200])
+        write_pdf(self.root / "no_pages.pdf", [])
+        (self.root / "folder.pdf").mkdir()
+
+        names = ["empty.pdf", "noise.pdf", "picture.pdf", "cut_off.pdf", "no_pages.pdf", "folder.pdf", "missing.pdf"]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(extract_text_pdf(str(self.root / name)), "")
+
+    def test_3_a_page_that_fails_keeps_the_other_pages(self):
+        path = self.root / "three_pages.pdf"
+        write_pdf(path, [["first page"], ["second page"], ["third page"]])
+        read_page = text_extraction._read_pdf_page
+
+        def fail_on_second_page(pdf, index):
+            if index == 1:
+                raise RuntimeError("damaged page")
+            return read_page(pdf, index)
+
+        with mock.patch.object(text_extraction, "_read_pdf_page", fail_on_second_page):
+            self.assertEqual(extract_text_pdf(str(path)), "[Page 1] first page\n[Page 3] third page")
+
+    def test_4_many_threads_read_pdfs_at_once(self):
+        paths = []
+        for number in range(12):
+            path = self.root / f"report_{number}.pdf"
+            write_pdf(path, [[f"report number {number}"], ["last page"]])
+            paths.append(str(path))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(extract_text_pdf, paths * 10))
+
+        expected = [f"[Page 1] report number {number}\n[Page 2] last page" for number in range(12)]
+        self.assertEqual(results, expected * 10)
+
+    def test_5_exiting_while_a_pdf_is_being_read_does_not_crash(self):
+        path = self.root / "long.pdf"
+        write_pdf(path, [[f"line {line} of page {page}" for line in range(40)] for page in range(200)])
+        script = textwrap.dedent(
+            """
+            import sys, threading, time
+            from smartlex.core.text_extraction import extract_text_pdf
+
+            def read_forever():
+                while True:
+                    extract_text_pdf(sys.argv[1])
+
+            threading.Thread(target=read_forever, daemon=True).start()
+            time.sleep(float(sys.argv[2]))
+            """
+        )
+        env = dict(os.environ, PYTHONPATH=str(Path(smartlex.__file__).parents[1]))
+
+        def exit_while_reading(delay):
+            command = [sys.executable, "-c", script, str(path), delay]
+            return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+
+        # Without the exit wait, a third to a half of these runs crash.
+        delays = [f"{0.1 + 0.05 * step:.2f}" for step in range(12)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            runs = list(pool.map(exit_while_reading, delays))
+        for delay, run in zip(delays, runs):
+            with self.subTest(delay=delay):
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
 
 
 if __name__ == "__main__":
