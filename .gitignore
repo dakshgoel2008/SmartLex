@@ -5,6 +5,7 @@
 output.json
 *.slex
 smartlex_catalog.db*
+smartlex.lock
 search_engine.log
 autocomplete_words.json
 

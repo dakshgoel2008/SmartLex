@@ -557,6 +557,43 @@ class TestTokenizerForOcrText(unittest.TestCase):
             ["information", "über", "straße", "istanbul", "москва", "café"],
         )
 
+    def test_maths_currency_and_other_symbols_separate_words(self):
+        self.assertEqual(
+            tokenize_keywords("x−y≤z ⟨psi|phi⟩ ∑i ∂f ₹500 €20 SmartLex™ 25℃ Na⁺ 10㎏", include_stopwords=True),
+            ["x", "y", "z", "psi", "phi", "i", "f", "500", "20", "smartlex", "25", "na", "10"],
+        )
+
+    def test_punctuation_of_every_script_separates_words(self):
+        self.assertEqual(
+            tokenize_keywords("किताब है। घर है॥ كلمة،كلمة؟ ジョン・スミス \x93quoted\x94", include_stopwords=True),
+            ["किताब", "है", "घर", "है", "كلمة", "كلمة", "ジョン", "スミス", "quoted"],
+        )
+
+    def test_letters_digits_and_marks_of_every_script_stay_in_words(self):
+        text = "नमस्ते தமிழ் ภาษาไทย 中文字符 한국어 x² H₂O ½ µm ℝ Ω ⠓⠑⠇⠇⠕ ⼈"
+        self.assertEqual(
+            tokenize_keywords(text, include_stopwords=True),
+            ["नमस्ते", "தமிழ்", "ภาษาไทย", "中文字符", "한국어", "x²", "h₂o", "½", "µm", "ℝ", "ω", "⠓⠑⠇⠇⠕", "⼈"],
+        )
+
+    def test_characters_above_u_ffff_follow_the_same_rules(self):
+        self.assertEqual(
+            tokenize_keywords("ok👍done a𝛁b 𝐱𝐲 𓂀𓁐 𝠀𝠁", include_stopwords=True),
+            ["ok", "done", "a", "b", "𝐱𝐲", "𓂀𓁐", "𝠀𝠁"],
+        )
+
+    def test_marks_over_symbols_and_emoji_selectors_are_left_out(self):
+        self.assertEqual(
+            tokenize_keywords("v⃗ AB⃗ I ❤️ you 1️⃣ #️⃣ ինչո՞ւ", include_stopwords=True),
+            ["v", "ab", "i", "you", "1", "ինչու"],
+        )
+
+    def test_words_next_to_symbols_are_found_in_text_and_names(self):
+        index = NativeIndex()
+        index.add_document("/docs/bill€march.txt", "Total ₹500 for x−y", 1, 1)
+        for query in ("500", "march", "x−y", "y", "₹500"):
+            self.assertEqual(index.search_paths(query, 5), ["/docs/bill€march.txt"], query)
+
     def test_invalid_utf8_bytes_do_not_crash(self):
         text = b"ok \xff\xfe \xe2\x82 end".decode("utf-8", errors="surrogateescape")
         index = NativeIndex()

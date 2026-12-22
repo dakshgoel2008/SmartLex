@@ -259,8 +259,11 @@ class SmartLexEngine:
     def restore_missing_documents(self) -> None:
         """Adds files that are in the catalog but not in the index, without reading them again."""
         indexed = set(self.native_index.get_all_paths())
-        missing = [path for path in self.catalog.get_all_metadata() if path not in indexed]
-        for path, mtime_ns, file_size, text in self.catalog.iter_documents(missing):
+        self.index_again([path for path in self.catalog.get_all_metadata() if path not in indexed])
+
+    def index_again(self, paths: List[str]) -> None:
+        """Indexes files again from the text saved in the catalog, without reading them."""
+        for path, mtime_ns, file_size, text in self.catalog.iter_documents(paths):
             if os.path.exists(path):
                 self.index_text(path, text, mtime_ns, file_size)
 

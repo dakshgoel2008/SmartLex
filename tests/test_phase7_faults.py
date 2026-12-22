@@ -318,6 +318,110 @@ class TestUpdateFromOlderVersion(FaultTestCase):
         self.assertEqual([call.args[0] for call in extract.call_args_list], [path])
         self.assertEqual(self.engine.catalog.get_document_text(path), "apple")
 
+    def sync_with_pdf_reader(self, texts):
+        """Syncs with a PDF reader that finds `texts`, a {path: text} dict, and returns the files it read."""
+        def read(path, **options):
+            return texts[path] if path in texts else extract_text_from_file(path, **options)
+
+        with mock.patch.object(processor, "extract_text_from_file", side_effect=read) as extract:
+            self.sync(self.engine)
+        return [call.args[0] for call in extract.call_args_list]
+
+    def turn_into_2_2_catalog(self, old_texts):
+        """Makes the catalog and index look as if SmartLex 2.2 had read these files."""
+        with self.engine.catalog._connect() as conn:
+            for path, text in old_texts.items():
+                conn.execute(
+                    "UPDATE documents SET compressed_text = ? WHERE path = ?", (CatalogDB._compress(text), path)
+                )
+            conn.execute("PRAGMA user_version = 1")
+        for path, text in old_texts.items():
+            self.engine.index_text(path, text, *CatalogDB.stat_file(path))
+
+    def test_pdfs_with_joined_letters_are_read_again_once(self):
+        joined = self.write("joined.pdf", "pdf")
+        plain = self.write("plain.pdf", "pdf")
+        note = self.write("note.txt", "apple")
+        new_texts = {joined: "[Page 1] profile settings", plain: "[Page 1] other words"}
+        self.sync_with_pdf_reader(new_texts)
+        self.turn_into_2_2_catalog({joined: "[Page 1] pro\ufb01le settings", plain: "[Page 1] other words"})
+        self.assertEqual(self.engine.search_paths("profile"), [])
+
+        self.assertEqual(self.sync_with_pdf_reader(new_texts), [joined])
+        self.assertEqual(self.sync_with_pdf_reader(new_texts), [])
+        self.assertEqual(self.engine.search_paths("profile"), [joined])
+        self.assertEqual(self.engine.search_paths("apple"), [note])
+
+    def test_a_file_read_again_keeps_its_text_if_none_is_found(self):
+        joined = self.write("joined.pdf", "pdf")
+        self.sync_with_pdf_reader({joined: "[Page 1] profile settings"})
+        self.turn_into_2_2_catalog({joined: "[Page 1] pro\ufb01le settings"})
+
+        self.assertEqual(self.sync_with_pdf_reader({joined: ""}), [joined])
+        self.assertEqual(self.sync_with_pdf_reader({joined: ""}), [])
+        self.assertEqual(self.engine.search_paths("settings"), [joined])
+        self.assertEqual(self.engine.catalog.get_document_text(joined), "[Page 1] pro\ufb01le settings")
+
+    def test_new_files_are_read_before_files_read_again(self):
+        joined = self.write("joined.pdf", "pdf")
+        self.sync_with_pdf_reader({joined: "[Page 1] profile"})
+        self.turn_into_2_2_catalog({joined: "[Page 1] pro\ufb01le"})
+        self.redo_after_update()
+        new = self.write("new.txt", "kiwi")
+
+        to_index, *_ = self.engine.catalog.detect_moves_and_plan_sync([joined, new])
+        self.assertEqual(to_index, [new, joined])
+
+    def test_nothing_is_read_again_once_the_catalog_is_up_to_date(self):
+        joined = self.write("joined.pdf", "pdf")
+        self.sync_with_pdf_reader({joined: "[Page 1] pro\ufb01le"})
+        self.assertEqual(self.sync_with_pdf_reader({joined: "[Page 1] profile"}), [])
+
+    def redo_after_update(self):
+        return self.engine.catalog.redo_after_update(
+            processor._was_misread_by_old_version, processor._was_split_differently_by_old_version
+        )
+
+    def index_stale_texts(self, stale_texts):
+        """Makes the index differ from the saved texts, as if an older version had split them."""
+        with self.engine.catalog._connect() as conn:
+            conn.execute("PRAGMA user_version = 2")
+        for path, text in stale_texts.items():
+            self.engine.index_text(path, text, *CatalogDB.stat_file(path))
+
+    def test_files_with_symbols_are_indexed_again_from_their_saved_text_once(self):
+        maths = self.write("maths.txt", "x−y price ₹500")
+        named = self.write("price€list.txt", "fresh words")
+        plain = self.write("plain.txt", "fresh words")
+        self.sync(self.engine)
+        self.index_stale_texts({maths: "stale", named: "stale", plain: "stale"})
+
+        with mock.patch.object(processor, "extract_text_from_file") as extract:
+            self.sync(self.engine)
+            extract.assert_not_called()
+            self.assertEqual(self.engine.search_paths("500"), [maths])
+            self.assertEqual(self.engine.search_paths("x−y"), [maths])
+            self.assertEqual(self.engine.search_paths("fresh"), [named])
+            self.assertEqual(self.engine.search_paths("stale"), [plain])
+
+            self.engine.index_text(maths, "stale", *CatalogDB.stat_file(maths))
+            self.sync(self.engine)
+            extract.assert_not_called()
+        self.assertCountEqual(self.engine.search_paths("stale"), [maths, plain])
+
+    def test_files_indexed_again_stay_so_if_the_app_stops_before_saving(self):
+        maths = self.write("maths.txt", "price ₹500")
+        self.sync(self.engine)
+        self.index_stale_texts({maths: "stale"})
+        self.assertTrue(self.engine.save())
+
+        # The update is saved in the catalog, then the app stops before it saves the index.
+        self.assertEqual(self.redo_after_update(), [maths])
+        engine = self.open_engine()
+        self.assertTrue(engine.load())
+        self.assertEqual(engine.search_paths("500"), [maths])
+        self.assertEqual(engine.search_paths("stale"), [])
+
 
 class TestWatcherFaults(FaultTestCase):
     def setUp(self):

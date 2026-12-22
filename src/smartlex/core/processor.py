@@ -1,6 +1,8 @@
 import concurrent.futures
 import os
+import re
 from collections import Counter
+from functools import cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -20,7 +22,7 @@ from smartlex.core.media_extractors import (
     run_audio_asr,
     run_image_ocr,
 )
-from smartlex.core.native_engine import SmartLexEngine
+from smartlex.core.native_engine import SmartLexEngine, tokenize_keywords
 from smartlex.core.text_extraction import (
     PLAIN_TEXT_EXTENSIONS,
     extract_text_from_file,
@@ -41,6 +43,15 @@ OCR_BATCH_SIZE = 4
 MAX_CRASHES = 2
 # Shutting the computer down during a long recording looks like a crash, so be more patient.
 MAX_RECORDING_CRASHES = 5
+
+# Joined letters such as "ﬁ" and "ﬂ". A word written with one cannot be found by typing it.
+_JOINED_LETTERS = re.compile("[\ufb00-\ufb06]")
+
+# Before 2.3, every character above ASCII and outside these ranges was part of words.
+_SPLIT_BEFORE_2_3 = (
+    (0x00A0, 0x00BF), (0x00D7, 0x00D7), (0x00F7, 0x00F7), (0x2000, 0x206F), (0x2190, 0x21FF),
+    (0x2500, 0x27BF), (0x3000, 0x3011), (0xFEFF, 0xFEFF), (0xFF01, 0xFF65), (0x1F300, 0x1FAFF),
+)
 
 
 def extract_keywords_from_file(file_path: str) -> List[str]:
@@ -74,6 +85,14 @@ def _extract_file_record(
 def _extract_contents(path: str) -> Optional[Record]:
     """Reads a file without OCR and speech-to-text, which run later."""
     return _extract_file_record(path, include_ocr=False, include_asr=False)
+
+
+def _keep_text_if_none_found(engine: SmartLexEngine, record: Record) -> Record:
+    """A file read again after an update keeps its old text if the new reader finds none."""
+    path, mtime_ns, file_size, content_hash, text = record
+    if text:
+        return record
+    return (path, mtime_ns, file_size, content_hash, engine.catalog.get_text_to_keep(path, content_hash))
 
 
 def _name_only_record(engine: SmartLexEngine, path: str) -> Optional[Record]:
@@ -333,11 +352,37 @@ def run_asr_pass(
     return processed
 
 
-def _was_misread_by_old_version(path: str, is_empty: bool) -> bool:
-    """Versions before 2.2 lost letters of Windows text files and skipped locked files forever."""
+def _was_misread_by_old_version(path: str, version: int, read_text: Callable[[], str]) -> bool:
+    """True if the reader `version` that read this file got its text wrong."""
     if is_image_file(path) or is_media_file(path):
         return False
-    return is_empty or Path(path).suffix.lower() in PLAIN_TEXT_EXTENSIONS
+    suffix = Path(path).suffix.lower()
+    # Before 2.2, letters of Windows text files were lost and locked files were skipped forever.
+    if version < 1 and (suffix in PLAIN_TEXT_EXTENSIONS or not read_text()):
+        return True
+    # Before 2.3, PDF text kept joined letters.
+    return version < 2 and suffix == ".pdf" and _JOINED_LETTERS.search(read_text()) is not None
+
+
+@cache
+def _split_off_since_2_3(char: str) -> bool:
+    """True for characters such as "−", "€" and "™" that are no longer part of words."""
+    code = ord(char)
+    if code < 0x80 or any(first <= code <= last for first, last in _SPLIT_BEFORE_2_3):
+        return False
+    # "1?2" stays one word of three letters only if "?" is part of words.
+    return [len(word) for word in tokenize_keywords(f"1{char}2")] != [3]
+
+
+def _has_characters_split_off_since_2_3(text: str) -> bool:
+    return not text.isascii() and any(_split_off_since_2_3(char) for char in set(text))
+
+
+def _was_split_differently_by_old_version(path: str, version: int, read_text: Callable[[], str]) -> bool:
+    """True if the reader `version` split the name or text of this file into other words than now."""
+    return version < 3 and (
+        _has_characters_split_off_since_2_3(Path(path).name) or _has_characters_split_off_since_2_3(read_text())
+    )
 
 
 def process_all_batches(
@@ -367,7 +412,9 @@ def process_all_batches(
     # Needed when the index file was missing, damaged or older than the catalog.
     engine.restore_missing_documents()
 
-    engine.catalog.read_again_after_update(_was_misread_by_old_version)
+    engine.index_again(
+        engine.catalog.redo_after_update(_was_misread_by_old_version, _was_split_differently_by_old_version)
+    )
     to_index, unchanged, deleted, moved = engine.catalog.detect_moves_and_plan_sync(all_paths)
 
     if deleted:
@@ -400,11 +447,13 @@ def process_all_batches(
                     return engine
                 if crashes.get(batch[0], 0) >= MAX_CRASHES:
                     record = _name_only_record(engine, batch[0])
-                    engine.add_documents_batch([record] if record else [])
+                    engine.add_documents_batch([_keep_text_if_none_found(engine, record)] if record else [])
                 else:
                     with engine.catalog.reading(batch):
                         records = executor.map(_extract_contents, batch)
-                        engine.add_documents_batch([record for record in records if record])
+                        engine.add_documents_batch(
+                            [_keep_text_if_none_found(engine, record) for record in records if record]
+                        )
 
                 done += len(batch)
                 if progress_callback:

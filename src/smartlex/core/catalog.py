@@ -6,6 +6,7 @@ import stat
 import time
 import zlib
 from contextlib import contextmanager
+from functools import cache, partial
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -20,8 +21,9 @@ LARGE_FILE_BYTES = 64 * 1024 * 1024
 HASH_SAMPLES = 8
 HASH_SAMPLE_BYTES = 1024 * 1024
 
-# Raise this when files that did not change must be read again after an update.
-READER_VERSION = 1
+# Raise this when files that did not change must be read or indexed again after an update.
+# 1 is SmartLex 2.2, 3 is 2.3.
+READER_VERSION = 3
 
 
 def is_damage(error: Exception) -> bool:
@@ -159,19 +161,43 @@ class CatalogDB:
         with self._connect() as conn:
             return conn.execute("SELECT mtime_ns, file_size FROM documents WHERE path = ?", (path,)).fetchone()
 
-    def read_again_after_update(self, was_misread: Callable[[str, bool], bool]) -> None:
-        """Makes the next sync read files again that an older version of SmartLex misread.
-        `was_misread` gets the path and whether no text was found in the file.
+    def redo_after_update(
+        self,
+        was_misread: Callable[[str, int, Callable[[], str]], bool],
+        was_split_differently: Callable[[str, int, Callable[[], str]], bool],
+    ) -> List[str]:
+        """Makes the next sync read files again that an older version of SmartLex misread, and returns
+        the files whose saved text it split into other words. Both functions get the path, the reader
+        version that read it and a function returning its text.
         """
         with self._connect() as conn:
-            if conn.execute("PRAGMA user_version").fetchone()[0] >= READER_VERSION:
-                return
-            rows = conn.execute("SELECT path, COALESCE(LENGTH(compressed_text), 0) = 0 FROM documents").fetchall()
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version >= READER_VERSION:
+                return []
+            misread, split_differently = [], []
+            for path, blob in conn.execute("SELECT path, compressed_text FROM documents"):
+                read_text = cache(partial(self._decompress, blob))
+                if was_misread(path, version, read_text):
+                    misread.append((path,))
+                elif was_split_differently(path, version, read_text):
+                    split_differently.append(path)
+            conn.executemany("UPDATE documents SET mtime_ns = 0 WHERE path = ?", misread)
+            # If SmartLex stops before the index is saved again, load() indexes these files again.
+            now = time.time()
             conn.executemany(
-                "UPDATE documents SET mtime_ns = 0 WHERE path = ?",
-                [(path,) for path, is_empty in rows if was_misread(path, is_empty)],
+                "UPDATE documents SET updated_at = ? WHERE path = ?", [(now, path) for path in split_differently]
             )
             conn.execute(f"PRAGMA user_version = {READER_VERSION}")
+        return split_differently
+
+    def get_text_to_keep(self, path: str, content_hash: str) -> str:
+        """The stored text of a file marked to be read again, if its content did not change."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT compressed_text FROM documents WHERE path = ? AND mtime_ns = 0 AND content_hash = ?",
+                (path, content_hash),
+            ).fetchone()
+        return self._decompress(row[0]) if row else ""
 
     def plan_incremental_sync(
         self, current_paths: Iterable[str]
@@ -256,6 +282,9 @@ class CatalogDB:
             files_to_index.append(new_path)
 
         deleted_files = [p for p in raw_deleted if p not in matched_old_paths]
+        # Files marked to be read again after an update are still searchable, so new and
+        # changed files go first.
+        files_to_index.sort(key=lambda path: path in existing_meta and existing_meta[path][0] == 0)
         return files_to_index, unchanged_files, deleted_files, moved_files
 
     def rename_document(
