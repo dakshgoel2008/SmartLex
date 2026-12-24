@@ -28,7 +28,8 @@ classifiers = [
     "Topic :: Desktop Environment :: File Managers",
 ]
 dependencies = [
-    "PyQt5>=5.15.9",
+    # 5.15.12 cannot find its own display plugins, so the window does not open.
+    "PyQt5>=5.15.9,<5.15.12",
     "Pillow>=10.0.0",
     # Newer versions need macOS 13, so pip installs an older one on macOS 11 and 12.
     "pypdfium2>=5.7.1,<6",

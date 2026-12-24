@@ -13,6 +13,8 @@ jobs:
   test:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    # A run takes a few minutes; a window waiting for a click would otherwise hang for hours.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
