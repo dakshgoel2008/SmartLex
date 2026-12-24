@@ -12,6 +12,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 from media_samples import (
     LYRICS,
     MPEG_AUDIO,
@@ -46,6 +47,12 @@ def write_song(path: Path, title: str, lyrics: str = "") -> Path:
         frames += id3_frame(b"USLT", described_text(lyrics))
     path.write_bytes(id3_tag(frames) + MPEG_AUDIO)
     return path
+
+
+def song_samples(seconds: float):
+    """Steady loud sound, as music is to the loudness measure."""
+    t = np.arange(int(seconds * fast_speech.SAMPLE_RATE)) / fast_speech.SAMPLE_RATE
+    return (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
 
 
 def write_silent_wav(path: Path, seconds: int = 1) -> None:
@@ -221,8 +228,9 @@ class TestWatcherSpeechPass(AudioTestCase):
 
 
 class FakeSegment:
-    def __init__(self, start, end, text):
+    def __init__(self, start, end, text, no_speech_prob=0.1, avg_logprob=-0.3):
         self.start, self.end, self.text = start, end, text
+        self.no_speech_prob, self.avg_logprob = no_speech_prob, avg_logprob
 
 
 class FakeWhisper:
@@ -232,13 +240,16 @@ class FakeWhisper:
         self.model = mock.Mock()
         self.model.detect_language.return_value = (detected_language, 0.9, [])
 
+    segments = [
+        FakeSegment(0.0, 50.0, " hello there "),
+        FakeSegment(50.0, 60.0, "  "),
+        FakeSegment(70.0, 100.0, "goodbye"),
+    ]
+
     def transcribe(self, path, **options):
-        segments = [
-            FakeSegment(0.0, 50.0, " hello there "),
-            FakeSegment(50.0, 60.0, "  "),
-            FakeSegment(70.0, 100.0, "goodbye"),
-        ]
-        self.chunk_length = options["chunk_length"]
+        segments = self.segments
+        self.options = options
+        self.chunk_length = options.get("chunk_length")
         return iter(segments), types.SimpleNamespace(duration=100.0, language=options["language"])
 
 
@@ -256,6 +267,7 @@ class TestWhisperBackend(unittest.TestCase):
             mock.patch.object(media_extractors, "get_duration", return_value=100.0),
             mock.patch.object(media_extractors, "is_damaged_file", return_value=False),
             mock.patch.object(media_extractors, "_get_whisper_pipeline", return_value=self.whisper),
+            mock.patch.object(fast_speech, "find_speech", return_value=[]),
             mock.patch.object(media_extractors, "_installed_faster_whisper_version", return_value="1.0"),
             mock.patch.object(media_extractors, "load_config", return_value=self.settings),
         ):
@@ -314,6 +326,43 @@ class TestWhisperBackend(unittest.TestCase):
         self.whisper.model.detect_language.assert_not_called()
         self.assertEqual(self.whisper.chunk_length, media_extractors.SHORT_CHUNK_SECONDS)
 
+    def sing(self):
+        """A 37-second song in which speech detection finds one second of voice."""
+        self.parts = [RecordingPart(0.0, song_samples(37))]
+        voice = [{"start": 12 * fast_speech.SAMPLE_RATE, "end": 13 * fast_speech.SAMPLE_RATE}]
+        fast_speech.find_speech.return_value = voice
+        self.whisper.segments = [
+            FakeSegment(0.0, 10.0, "sung words"),
+            FakeSegment(10.0, 20.0, "Thank you.", no_speech_prob=0.9, avg_logprob=-1.2),
+            FakeSegment(20.0, 30.0, "quiet line", no_speech_prob=0.9, avg_logprob=-0.5),
+            FakeSegment(30.0, 37.0, "unsure line", no_speech_prob=0.3, avg_logprob=-1.5),
+        ]
+
+    def test_song_is_transcribed_in_pieces_without_what_whisper_made_up(self):
+        self.sing()
+        self.assertEqual(run_audio_asr("song.mp3"), "[00:00] sung words\n[00:20] quiet line\n[00:30] unsure line")
+        self.assertEqual(
+            self.whisper.options["clip_timestamps"],
+            [{"start": 0.0, "end": 10.0}, {"start": 10.0, "end": 20.0}, {"start": 20.0, "end": 30.0},
+             {"start": 30.0, "end": 37.0}],
+        )
+        # The language is told from the voice alone, not from the music.
+        (sample,), options = self.whisper.model.detect_language.call_args
+        self.assertEqual((len(sample), options), (fast_speech.SAMPLE_RATE, {}))
+
+    def test_song_in_a_chosen_language_skips_detection(self):
+        self.sing()
+        self.settings["ASR_LANGUAGE"] = "hi"
+        run_audio_asr("song.mp3")
+        self.whisper.model.detect_language.assert_not_called()
+        self.assertEqual(self.whisper.options["language"], "hi")
+
+    def test_no_pieces_are_never_handed_to_whisper(self):
+        # Whisper would transcribe the whole recording if it got no pieces.
+        pipeline = mock.Mock()
+        self.assertEqual(list(media_extractors._transcribe_music(pipeline, song_samples(5), [], [], "")), [])
+        pipeline.transcribe.assert_not_called()
+
 
 class TestFastSpeech(unittest.TestCase):
     """The choice of model and the transcript, with the models themselves replaced."""
@@ -330,15 +379,15 @@ class TestFastSpeech(unittest.TestCase):
             for s in range(0, 50, 10)
         ]
         fake_package = types.ModuleType("faster_whisper")
-        samples = [0.0] * 50 * fast_speech.SAMPLE_RATE
+        self.samples = [0.0] * 50 * fast_speech.SAMPLE_RATE
         for patcher in (
             mock.patch.dict(sys.modules, {"faster_whisper": fake_package}),
             mock.patch.object(
-                media_extractors, "read_parts", side_effect=lambda path: iter([RecordingPart(0.0, samples)])
+                media_extractors, "read_parts", side_effect=lambda path: iter([RecordingPart(0.0, self.samples)])
             ),
             mock.patch.object(media_extractors, "get_duration", return_value=50.0),
             mock.patch.object(fast_speech, "is_installed", return_value=True),
-            mock.patch.object(fast_speech, "_find_speech", side_effect=lambda audio: self.spans),
+            mock.patch.object(fast_speech, "find_speech", side_effect=lambda audio: self.spans),
             mock.patch.object(
                 fast_speech, "_detect_language", side_effect=lambda audio, spans: self.detected_language
             ),
@@ -352,14 +401,38 @@ class TestFastSpeech(unittest.TestCase):
     def load_recognizer(self, model):
         self.loaded.append(model)
         recognizer = mock.Mock()
-        recognizer.recognize.side_effect = lambda clips, sample_rate: ["hello"] * len(clips)
+        recognizer.recognize.side_effect = self.recognize
         return recognizer
+
+    def recognize(self, clips, sample_rate):
+        self.clip_seconds = getattr(self, "clip_seconds", []) + [len(clip) / sample_rate for clip in clips]
+        return ["hello"] * len(clips)
 
     def test_every_segment_gets_its_own_timestamp(self):
         self.assertEqual(
             run_audio_asr("a.wav"),
             "[00:00] hello\n[00:10] hello\n[00:20] hello\n[00:30] hello\n[00:40] hello",
         )
+
+    def test_song_is_transcribed_in_pieces_of_all_its_sound(self):
+        self.samples = song_samples(37)
+        self.spans = [{"start": 12 * fast_speech.SAMPLE_RATE, "end": 13 * fast_speech.SAMPLE_RATE}]
+        self.assertEqual(run_audio_asr("song.mp3"), "[00:00] hello\n[00:10] hello\n[00:20] hello\n[00:30] hello")
+        self.assertEqual(self.clip_seconds, [10, 10, 10, 7])
+        # The language is told from the voice, not from the music before it.
+        self.assertEqual(fast_speech._detect_language.call_args.args[1], self.spans)
+
+    def test_talk_over_quiet_pauses_keeps_what_speech_detection_found(self):
+        self.samples = song_samples(50)
+        self.spans = [{"start": 0, "end": 50 * fast_speech.SAMPLE_RATE}]
+        self.assertEqual(run_audio_asr("talk.mp3"), "[00:00] hello")
+        self.assertEqual(self.clip_seconds, [50])
+
+    def test_music_without_any_voice_loads_no_model(self):
+        self.samples = song_samples(37)
+        self.spans = []
+        self.assertEqual(run_audio_asr("instrumental.mp3"), "")
+        self.assertEqual(self.loaded, [])
 
     def test_detected_language_picks_the_model(self):
         for language, model in (
@@ -644,6 +717,121 @@ class TestUpdateFromOlderVersions(AudioTestCase):
         with mock.patch.object(processor, "_extract_contents", wraps=processor._extract_contents) as extract:
             self.sync([song, talk, clean])
         extract.assert_not_called()
+
+
+class TestSongsTranscribedAgain(AudioTestCase):
+    """Before 2.3, most singing was not transcribed. Recordings with few words are transcribed once more."""
+
+    def save_transcript_from_2_2(self, path: Path, transcript: str) -> None:
+        mtime_ns, file_size = CatalogDB.stat_file(str(path))
+        content_hash = CatalogDB.compute_file_hash(str(path))
+        self.engine.catalog.save_transcript(content_hash, "custom", transcript)
+        record = (str(path), mtime_ns, file_size, content_hash, transcript)
+        self.engine.add_documents_batch([record], asr_engine="custom")
+
+    def set_reader_version(self, version: int) -> None:
+        conn = sqlite3.connect(self.engine.catalog.db_path)
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.close()
+
+    def test_recordings_with_few_words_a_minute_are_transcribed_again_once(self):
+        song = self.make_wav("song", seconds=120)
+        instrumental = self.make_wav("instrumental", seconds=30)
+        talk = self.make_wav("talk", seconds=2)
+        self.save_transcript_from_2_2(song, "[01:10] faded")
+        self.save_transcript_from_2_2(instrumental, "")
+        self.save_transcript_from_2_2(talk, "[00:00] we approved the plan for the new harbour")
+        self.set_reader_version(4)
+
+        self.sync([song, instrumental, talk])
+        self.assertEqual(self.transcribed, [str(instrumental), str(song)])
+        self.assertEqual(sorted(self.search_paths("quarterly budget")), [str(instrumental), str(song)])
+        self.assertEqual(self.search_paths("faded"), [])
+        self.assertEqual(self.search_paths("harbour"), [str(talk)])
+        self.assertEqual(set(self.engine.catalog.get_asr_engines().values()), {"custom"})
+
+        self.sync([song, instrumental, talk])
+        self.assertEqual(len(self.transcribed), 2)
+
+    def test_line_timestamps_are_not_counted_as_words(self):
+        song = self.make_wav("song", seconds=60)
+        # 40 words in a minute, or 80 if each timestamp counted as a word.
+        self.save_transcript_from_2_2(song, "\n".join(f"[00:{second:02}] oh" for second in range(40)))
+        self.set_reader_version(4)
+        self.sync([song])
+        self.assertEqual(self.transcribed, [str(song)])
+
+    def test_copies_are_transcribed_again_once(self):
+        song = self.make_wav("song", seconds=60)
+        copy = self.root / "copy.wav"
+        copy.write_bytes(song.read_bytes())
+        self.save_transcript_from_2_2(song, "")
+        self.save_transcript_from_2_2(copy, "")
+        self.set_reader_version(4)
+        self.sync([song, copy])
+        self.assertEqual(len(self.transcribed), 1)
+        self.assertEqual(sorted(self.search_paths("quarterly budget")), [str(copy), str(song)])
+
+    def test_copy_is_transcribed_again_when_the_other_copy_is_gone(self):
+        gone = self.make_wav("gone", seconds=60)
+        song = self.root / "song.wav"
+        song.write_bytes(gone.read_bytes())
+        self.save_transcript_from_2_2(gone, "")
+        self.save_transcript_from_2_2(song, "")
+        gone.unlink()
+        self.set_reader_version(4)
+        self.sync([song])
+        self.assertEqual(self.transcribed, [str(song)])
+
+    def test_transcripts_of_files_no_longer_indexed_are_dropped(self):
+        talk = self.make_wav("talk", seconds=2)
+        self.save_transcript_from_2_2(talk, "[00:00] we approved the plan for the new harbour")
+        self.engine.catalog.save_transcript("gone-song", "custom", "[00:30] faded")
+        self.set_reader_version(4)
+        self.sync([talk])
+        self.assertIsNone(self.engine.catalog.get_transcript("gone-song", "custom"))
+        self.assertEqual(self.transcribed, [])
+
+    def test_recordings_that_cannot_be_opened_keep_their_transcript(self):
+        cloud = self.make_wav("cloud", seconds=60)
+        damaged = self.root / "damaged.wav"
+        damaged.write_bytes(b"RIFF" + os.urandom(4000))
+        deleted = self.make_wav("deleted", seconds=60)
+        for path in (cloud, damaged, deleted):
+            self.save_transcript_from_2_2(path, "")
+        deleted.unlink()
+        self.set_reader_version(4)
+
+        is_cloud = lambda path: path == str(cloud)
+        with mock.patch.object(processor, "is_online_only", side_effect=is_cloud), mock.patch.object(
+            processor, "get_duration", wraps=processor.get_duration
+        ) as get_duration:
+            self.sync([cloud, damaged])
+
+        self.assertNotIn(mock.call(str(cloud)), get_duration.call_args_list)
+        self.assertEqual(self.transcribed, [])
+        self.assertEqual(self.engine.catalog.get_asr_engines(), {str(cloud): "custom", str(damaged): "custom"})
+
+    def test_recording_that_crashes_the_check_is_not_opened_at_every_start(self):
+        song = self.make_wav("song", seconds=60)
+        self.save_transcript_from_2_2(song, "")
+        self.set_reader_version(4)
+
+        class Crash(BaseException):
+            """Stands in for the decoder ending the process."""
+
+        with mock.patch.object(processor, "get_duration", side_effect=Crash), self.assertRaises(Crash):
+            self.sync([song])
+        with mock.patch.object(processor, "get_duration") as get_duration:
+            self.sync([song])
+        get_duration.assert_not_called()
+
+    def test_nothing_is_transcribed_again_once_the_catalog_is_up_to_date(self):
+        song = self.make_wav("song", seconds=60)
+        self.save_transcript_from_2_2(song, "")
+        self.set_reader_version(5)
+        self.sync([song])
+        self.assertEqual(self.transcribed, [])
 
 
 if __name__ == "__main__":

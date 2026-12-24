@@ -5,6 +5,7 @@ from functools import lru_cache
 from typing import Iterator, List, NamedTuple, Optional
 
 from smartlex.core.logger import setup_logger
+from smartlex.core.loud_parts import find_music_pieces, opening
 from smartlex.core.recording import SAMPLE_RATE
 from smartlex.core.speech_models import cpu_threads, load_from_hub, load_whisper
 
@@ -74,11 +75,13 @@ def unload() -> None:
 
 
 def transcribe(audio, language: str) -> Iterator[SpeechSegment]:
-    """Yields the spoken segments of 16 kHz mono audio. An empty `language` detects it."""
-    spans = _find_speech(audio)
+    """Yields the spoken or sung segments of 16 kHz mono audio. An empty `language` detects it."""
+    speech = find_speech(audio)
+    music_pieces = find_music_pieces(audio, speech)
+    spans = speech if music_pieces is None else music_pieces
     if not spans:
         return
-    language = language or _detect_language(audio, spans)
+    language = language or _detect_language(audio, speech)
     model = _model_for(language)
     if model is None:
         logger.warning(f"Fast speech-to-text does not support the language '{language}'; nothing was transcribed.")
@@ -135,7 +138,7 @@ def _load_language_detector():
     return load_whisper(LANGUAGE_DETECTOR)
 
 
-def _find_speech(audio) -> List[dict]:
+def find_speech(audio) -> List[dict]:
     """Returns the {"start", "end"} sample positions of speech, split at pauses."""
     from faster_whisper.vad import VadOptions, get_speech_timestamps  # type: ignore
 
@@ -146,14 +149,5 @@ def _find_speech(audio) -> List[dict]:
 
 
 def _detect_language(audio, spans: List[dict]) -> str:
-    """Detects the language from the first 30 seconds of speech."""
-    import numpy as np
-
-    clips = []
-    seconds = 0.0
-    for span in spans:
-        clips.append(audio[span["start"] : span["end"]])
-        seconds += (span["end"] - span["start"]) / SAMPLE_RATE
-        if seconds >= 30:
-            break
-    return _load_language_detector().detect_language(np.concatenate(clips))[0]
+    """Detects the language from the first 30 seconds of the spans."""
+    return _load_language_detector().detect_language(opening(audio, spans))[0]

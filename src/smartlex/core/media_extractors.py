@@ -25,8 +25,9 @@ from smartlex.core import fast_speech
 from smartlex.core.config import FAST_SPEECH, load_config
 from smartlex.core.files import decode_text
 from smartlex.core.logger import setup_logger
+from smartlex.core.loud_parts import find_music_pieces, opening
 from smartlex.core.media_tags import read_media_tags
-from smartlex.core.recording import get_duration, is_damaged_file, read_parts
+from smartlex.core.recording import SAMPLE_RATE, get_duration, is_damaged_file, read_parts
 from smartlex.core.speech_models import load_whisper
 
 logger = setup_logger(__name__)
@@ -992,6 +993,9 @@ ASR_BATCH_SIZE = 1
 # words. Shorter chunks fix that, but they are slower and do not help English.
 SHORT_CHUNK_LANGUAGES = {"hi", "ur"}
 SHORT_CHUNK_SECONDS = 15
+# Whisper's own test for a segment it made up from music or noise.
+NO_SPEECH_PROBABILITY = 0.6
+LOW_AVERAGE_LOG_PROBABILITY = -1.0
 
 _whisper_pipeline = None
 _whisper_model_name = ""
@@ -1168,6 +1172,10 @@ def _transcribe_with_whisper(
             return None
 
         def transcribe_part(samples) -> Iterable:
+            speech = fast_speech.find_speech(samples)
+            music_pieces = find_music_pieces(samples, speech)
+            if music_pieces is not None:
+                return _transcribe_music(pipeline, samples, speech, music_pieces, settings["ASR_LANGUAGE"])
             language = (
                 settings["ASR_LANGUAGE"] or pipeline.model.detect_language(samples, vad_filter=True)[0]
             )
@@ -1181,6 +1189,26 @@ def _transcribe_with_whisper(
             return segments
 
         return _build_transcript(file_path, transcribe_part, should_cancel, on_progress)
+
+
+def _transcribe_music(pipeline, samples, speech: List[dict], pieces: List[dict], language: str) -> Iterable:
+    """Transcribes each piece of a song on its own, leaving out what Whisper made up."""
+    if not pieces:
+        return []
+    language = language or pipeline.model.detect_language(opening(samples, speech))[0]
+    segments, _info = pipeline.transcribe(
+        samples,
+        batch_size=ASR_BATCH_SIZE,
+        language=language,
+        clip_timestamps=[
+            {"start": piece["start"] / SAMPLE_RATE, "end": piece["end"] / SAMPLE_RATE} for piece in pieces
+        ],
+    )
+    return (
+        segment
+        for segment in segments
+        if segment.no_speech_prob <= NO_SPEECH_PROBABILITY or segment.avg_logprob >= LOW_AVERAGE_LOG_PROBABILITY
+    )
 
 
 def run_audio_asr(

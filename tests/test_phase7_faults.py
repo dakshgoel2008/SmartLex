@@ -379,7 +379,9 @@ class TestUpdateFromOlderVersion(FaultTestCase):
 
     def redo_after_update(self):
         return self.engine.catalog.redo_after_update(
-            processor._was_misread_by_old_version, processor._was_split_differently_by_old_version
+            processor._was_misread_by_old_version,
+            processor._was_split_differently_by_old_version,
+            processor._was_transcribed_badly_by_old_version,
         )
 
     def index_stale_texts(self, stale_texts):

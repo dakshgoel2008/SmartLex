@@ -22,9 +22,9 @@ LARGE_FILE_BYTES = 64 * 1024 * 1024
 HASH_SAMPLES = 8
 HASH_SAMPLE_BYTES = 1024 * 1024
 
-# Raise this when files that did not change must be read or indexed again after an update.
-# 1 is SmartLex 2.2, 4 is 2.3.
-READER_VERSION = 4
+# Raise this when files that did not change must be read, indexed or transcribed again after an
+# update. 1 is SmartLex 2.2, 5 is 2.3.
+READER_VERSION = 5
 
 
 def is_damage(error: Exception) -> bool:
@@ -166,10 +166,12 @@ class CatalogDB:
         self,
         was_misread: Callable[[str, int, Callable[[], str]], bool],
         was_split_differently: Callable[[str, int, Callable[[], str]], bool],
+        was_transcribed_badly: Callable[[str, int, str], bool],
     ) -> List[str]:
         """Makes the next sync read files again that an older version of SmartLex misread, and returns
         the files whose saved text it split into other words. Both functions get the path, the reader
-        version that read it and a function returning its text.
+        version that read it and a function returning its text. `was_transcribed_badly` gets the path,
+        version and a saved transcript, and true makes the speech pass transcribe that recording again.
         """
         with self._connect() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -189,7 +191,34 @@ class CatalogDB:
                 "UPDATE documents SET updated_at = ? WHERE path = ?", [(now, path) for path in split_differently]
             )
             conn.execute(f"PRAGMA user_version = {READER_VERSION}")
+        # Only once the version is saved, so a recording that crashes the app when opened here
+        # does not crash every start.
+        with self._connect() as conn:
+            self._forget_bad_transcripts(conn, version, was_transcribed_badly)
         return split_differently
+
+    def _forget_bad_transcripts(
+        self, conn: sqlite3.Connection, version: int, was_transcribed_badly: Callable[[str, int, str], bool]
+    ) -> None:
+        """Drops the transcripts of the recordings `was_transcribed_badly` picks, and of files no longer
+        indexed, which may be as bad. The speech pass transcribes those recordings again.
+        """
+        paths_by_hash: Dict[str, List[str]] = {}
+        for path, content_hash in conn.execute("SELECT path, content_hash FROM documents"):
+            paths_by_hash.setdefault(content_hash, []).append(path)
+        bad = set()
+        for content_hash, blob in conn.execute("SELECT content_hash, compressed_text FROM transcripts"):
+            if content_hash in bad:
+                continue
+            paths = paths_by_hash.get(content_hash, [])
+            transcript = self._decompress(blob)
+            if not paths or any(was_transcribed_badly(path, version, transcript) for path in paths):
+                bad.add(content_hash)
+        conn.executemany("DELETE FROM transcripts WHERE content_hash = ?", [(h,) for h in bad])
+        conn.executemany(
+            "UPDATE documents SET asr_engine = '' WHERE path = ?",
+            [(path,) for h in bad for path in paths_by_hash.get(h, [])],
+        )
 
     def get_text_to_keep(self, path: str, content_hash: str) -> str:
         """The stored text of a file marked to be read again, if its content did not change."""

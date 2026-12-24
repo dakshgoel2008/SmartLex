@@ -25,7 +25,9 @@ from smartlex.core.media_extractors import (
     run_image_ocr,
 )
 from smartlex.core.native_engine import SmartLexEngine, tokenize_keywords
+from smartlex.core.recording import get_duration
 from smartlex.core.text_extraction import (
+    LINE_TIMESTAMP_PATTERN,
     PLAIN_TEXT_EXTENSIONS,
     extract_text_from_file,
     is_image_file,
@@ -54,6 +56,10 @@ _SPLIT_BEFORE_2_3 = (
     (0x00A0, 0x00BF), (0x00D7, 0x00D7), (0x00F7, 0x00F7), (0x2000, 0x206F), (0x2190, 0x21FF),
     (0x2500, 0x27BF), (0x3000, 0x3011), (0xFEFF, 0xFEFF), (0xFF01, 0xFF65), (0x1F300, 0x1FAFF),
 )
+
+# Before 2.3, only what speech detection found was transcribed, which is little of most songs.
+# Talks have over 100 words a minute, so a transcript with fewer may have missed singing.
+_FEW_WORDS_PER_MINUTE = 60
 
 # Tag lines written before 2.3. A stored one that the tag reader does not write now was misread.
 _TAG_LINE_BEFORE_2_3 = re.compile(
@@ -447,6 +453,19 @@ def _has_characters_split_off_since_2_3(text: str) -> bool:
     return not text.isascii() and any(_split_off_since_2_3(char) for char in set(text))
 
 
+def _was_transcribed_badly_by_old_version(path: str, version: int, transcript: str) -> bool:
+    """True if the speech pass of reader `version` may have missed the singing in this recording."""
+    # Opening a file still in the cloud would download it, and a pipe could wait forever.
+    if version >= 5 or not is_media_file(path) or is_online_only(path) or CatalogDB.stat_file(path) is None:
+        return False
+    try:
+        minutes = get_duration(path) / 60
+    except Exception:
+        return False  # gone or damaged
+    words = len(LINE_TIMESTAMP_PATTERN.sub("", transcript).split())
+    return minutes > 0 and words < _FEW_WORDS_PER_MINUTE * minutes
+
+
 def _was_split_differently_by_old_version(path: str, version: int, read_text: Callable[[], str]) -> bool:
     """True if the reader `version` split the name or text of this file into other words than now."""
     return version < 3 and (
@@ -482,7 +501,11 @@ def process_all_batches(
     engine.restore_missing_documents()
 
     engine.index_again(
-        engine.catalog.redo_after_update(_was_misread_by_old_version, _was_split_differently_by_old_version)
+        engine.catalog.redo_after_update(
+            _was_misread_by_old_version,
+            _was_split_differently_by_old_version,
+            _was_transcribed_badly_by_old_version,
+        )
     )
     to_index, unchanged, deleted, moved = engine.catalog.detect_moves_and_plan_sync(all_paths)
 
