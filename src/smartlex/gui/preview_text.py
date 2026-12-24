@@ -1,9 +1,11 @@
 """Picks the parts of a file's text worth showing in the preview panel. Qt-free."""
 
 import re
+from bisect import bisect_left
 from typing import List, NamedTuple, Optional, Sequence
 
-from smartlex.gui.result_formatting import clean_snippet, format_clock, matched_words_pattern
+from smartlex.core.snippets import find_matches
+from smartlex.gui.result_formatting import clean_snippet, format_clock
 
 # Very long files are previewed from their beginning only, to keep the panel instant.
 MAX_TEXT_LENGTH = 1_000_000
@@ -43,16 +45,17 @@ def document_passages(text: str, matched_words: Sequence[str], with_places: bool
     """Returns the passages holding the most matched words, in document order.
     `with_places` adds the page, slide or sheet each one is on."""
     text = text[:MAX_TEXT_LENGTH]
-    pattern = matched_words_pattern(matched_words)
+    matches = find_matches(text, matched_words)
+    match_starts = [match.start for match in matches]
     candidates = []
     covered_until = -1
-    if pattern is not None:
-        for match in pattern.finditer(text):
-            if match.start() < covered_until:
-                continue
-            start = max(0, match.start() - PASSAGE_LENGTH // 3)
-            covered_until = start + PASSAGE_LENGTH
-            candidates.append((_count_matched_words(text[start:covered_until], matched_words), start))
+    for match in matches:
+        if match.start < covered_until:
+            continue
+        start = max(0, match.start - PASSAGE_LENGTH // 3)
+        covered_until = start + PASSAGE_LENGTH
+        inside = matches[bisect_left(match_starts, start) : bisect_left(match_starts, covered_until)]
+        candidates.append((len({m.word for m in inside if m.end <= covered_until}), start))
 
     if not candidates:
         beginning = _passage_at(text, 0, 3 * PASSAGE_LENGTH, with_places)
@@ -66,17 +69,13 @@ def _shorten(line: Passage, matched_words: Sequence[str]) -> Passage:
     """Cuts a long spoken line down to the part around its first matched word."""
     if len(line.text) <= PASSAGE_LENGTH:
         return line
-    match = None
-    pattern = matched_words_pattern(matched_words)
-    if pattern is not None:
-        match = pattern.search(line.text)
-    start = max(0, match.start() - PASSAGE_LENGTH // 3) if match else 0
+    matches = find_matches(line.text, matched_words, max_per_word=1)
+    start = max(0, matches[0].start - PASSAGE_LENGTH // 3) if matches else 0
     return line._replace(text=_cut(line.text, start, PASSAGE_LENGTH))
 
 
 def _count_matched_words(text: str, matched_words: Sequence[str]) -> int:
-    lower_text = text.lower()
-    return sum(1 for word in matched_words if word.lower() in lower_text)
+    return len({match.word for match in find_matches(text, matched_words, max_per_word=1)})
 
 
 def _passage_at(text: str, start: int, length: int, with_places: bool) -> Passage:

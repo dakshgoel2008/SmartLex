@@ -1,4 +1,5 @@
 import atexit
+import re
 import shutil
 import subprocess
 import tempfile
@@ -296,6 +297,10 @@ def is_image_file(file_path: str) -> bool:
 def is_media_file(file_path: str) -> bool:
     ext = Path(file_path).suffix.lower()
     return ext in AUDIO_EXTENSIONS or ext in VIDEO_EXTENSIONS
+
+
+# "[02:18]" or "[01:02:18]" at the start of a transcript or subtitle line.
+LINE_TIMESTAMP_PATTERN = re.compile(r"^\[(?:\d{1,2}:)?\d{1,2}:\d{2}\]", re.MULTILINE)
 
 
 def has_line_timestamps(file_path: str) -> bool:

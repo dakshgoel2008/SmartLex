@@ -446,6 +446,91 @@ PyObject* py_tokenize_keywords(PyObject* /*self*/, PyObject* args, PyObject* kwd
     });
 }
 
+// Copies a list of str or bytes into `words`. Returns false with a Python error set.
+bool read_words(PyObject* py_words, std::vector<std::string>& words) {
+    PyObject* sequence = PySequence_Fast(py_words, "words must be a list");
+    if (!sequence) {
+        return false;
+    }
+    bool ok = true;
+    try {
+        Py_ssize_t count = PySequence_Fast_GET_SIZE(sequence);
+        for (Py_ssize_t i = 0; i < count && ok; ++i) {
+            PyObject* item = PySequence_Fast_GET_ITEM(sequence, i);
+            Py_ssize_t size = 0;
+            if (PyUnicode_Check(item)) {
+                const char* data = PyUnicode_AsUTF8AndSize(item, &size);
+                ok = data != nullptr;
+                if (ok) words.emplace_back(data, static_cast<size_t>(size));
+            } else if (PyBytes_Check(item)) {
+                char* data = nullptr;
+                ok = PyBytes_AsStringAndSize(item, &data, &size) == 0;
+                if (ok) words.emplace_back(data, static_cast<size_t>(size));
+            } else {
+                PyErr_SetString(PyExc_TypeError, "words must be str or bytes");
+                ok = false;
+            }
+        }
+    } catch (...) {
+        Py_DECREF(sequence);
+        throw;
+    }
+    Py_DECREF(sequence);
+    return ok;
+}
+
+// Module-level helper: find_words(text, words, max_per_word=0)
+// Returns [(start, end, word, position, exact), ...] in the order of the text.
+PyObject* py_find_words(PyObject* /*self*/, PyObject* args, PyObject* kwds) {
+    static const char* kwlist[] = {"text", "words", "max_per_word", nullptr};
+    const char* text = nullptr;
+    Py_ssize_t text_size = 0;
+    PyObject* py_words = nullptr;
+    Py_ssize_t max_per_word = 0;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "s#O|n", const_cast<char**>(kwlist),
+                                     &text, &text_size, &py_words, &max_per_word)) {
+        return nullptr;
+    }
+    if (max_per_word < 0) {
+        PyErr_SetString(PyExc_ValueError, "max_per_word must not be negative");
+        return nullptr;
+    }
+
+    return call_safely([&]() -> PyObject* {
+        std::vector<std::string> words;
+        if (!read_words(py_words, words)) {
+            return nullptr;
+        }
+        std::string s_text(text, static_cast<size_t>(text_size));
+        std::vector<smartlex::WordMatch> matches;
+        {
+            GilRelease unlocked;
+            matches = smartlex::Tokenizer::find_words(s_text, words, static_cast<size_t>(max_per_word));
+        }
+
+        PyObject* py_list = PyList_New(static_cast<Py_ssize_t>(matches.size()));
+        if (!py_list) return nullptr;
+        for (size_t i = 0; i < matches.size(); ++i) {
+            const smartlex::WordMatch& m = matches[i];
+            PyObject* item = Py_BuildValue(
+                "(nnnnO)",
+                static_cast<Py_ssize_t>(m.start),
+                static_cast<Py_ssize_t>(m.end),
+                static_cast<Py_ssize_t>(m.word),
+                static_cast<Py_ssize_t>(m.position),
+                m.exact ? Py_True : Py_False
+            );
+            if (!item) {
+                Py_DECREF(py_list);
+                return nullptr;
+            }
+            PyList_SET_ITEM(py_list, static_cast<Py_ssize_t>(i), item);
+        }
+        return py_list;
+    });
+}
+
 // Module-level helper: stem_word(word)
 PyObject* py_stem_word(PyObject* /*self*/, PyObject* args) {
     const char* word = nullptr;
@@ -474,6 +559,8 @@ PyMethodDef module_methods[] = {
      METH_VARARGS | METH_KEYWORDS, "Parallel C++20 directory scanner returning priority-sorted files."},
     {"tokenize_keywords", _PyCFunction_CAST(py_tokenize_keywords),
      METH_VARARGS | METH_KEYWORDS, "Tokenize text into normalized keywords using C++20 Tokenizer."},
+    {"find_words", _PyCFunction_CAST(py_find_words),
+     METH_VARARGS | METH_KEYWORDS, "Find the searched words in a text, splitting words like the index."},
     {"stem_word", py_stem_word, METH_VARARGS, "Compute Porter-style English stem of a word."},
     {"edit_distance", py_edit_distance, METH_VARARGS, "Compute bounded Levenshtein edit distance."},
     {nullptr, nullptr, 0, nullptr}

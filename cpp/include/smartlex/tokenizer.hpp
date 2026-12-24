@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -14,6 +15,15 @@ struct Token {
     uint32_t position;      // Word index in the document (0, 1, 2, ...)
 };
 
+// A word of a text that is one of the searched words, or another form of it.
+struct WordMatch {
+    size_t start;      // offsets in characters (code points), as Python counts them
+    size_t end;
+    size_t word;       // index of the searched word
+    size_t position;   // word number in the text
+    bool exact;        // false for another form, such as "runs" for "running"
+};
+
 class Tokenizer {
 public:
     // Splits text into lowercase tokens with positions. Numbers and identifiers are kept.
@@ -24,6 +34,12 @@ public:
 
     // Light English suffix stemmer, e.g. "algorithms" -> "algorithm", "running" -> "run".
     static std::string stem_word(const std::string& word);
+
+    // Finds the words of `text` that equal a searched word or share its stem, splitting
+    // words like tokenize(). Keeps at most `max_per_word` for each searched word, 0 for all.
+    static std::vector<WordMatch> find_words(const std::string& text,
+                                             const std::vector<std::string>& words,
+                                             size_t max_per_word);
 
     // Stopwords stay in the index for phrase search; this only filters autocomplete.
     static bool is_stopword(const std::string& word);

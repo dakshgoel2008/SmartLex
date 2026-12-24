@@ -67,10 +67,29 @@ class TestPhase4GuiHelpers(unittest.TestCase):
         highlighted = re.findall(r"<span[^>]*>(.*?)</span>", html_text)
         self.assertEqual(highlighted, ["Invoice", "2024"])
 
-    def test_highlight_matches_stems_as_prefixes_at_word_start_only(self):
-        html_text = highlight_snippet_html("computing and computers, not precompute", ["comput"])
+    def test_highlight_marks_whole_words_and_their_other_forms(self):
+        text = "He runs, ran and was running; rerunning. Art starts at the artist's art"
+        html_text = highlight_snippet_html(text, ["running", "art"])
         highlighted = re.findall(r"<span[^>]*>(.*?)</span>", html_text)
-        self.assertEqual(highlighted, ["computing", "computers"])
+        self.assertEqual(highlighted, ["runs", "running", "Art", "art"])
+
+    def test_highlight_splits_words_like_the_search(self):
+        def highlighted(text, words):
+            return re.findall(r"<span[^>]*>(.*?)</span>", highlight_snippet_html(text, words))
+
+        self.assertEqual(highlighted("über alles, ber", ["ber"]), ["ber"])
+        self.assertEqual(highlighted("नमस्ते दुनिया", ["दुनिया"]), ["दुनिया"])
+        self.assertEqual(highlighted("an exam\u00adple", ["example"]), ["exam\u00adple"])
+        self.assertEqual(highlighted("İstanbul", ["istanbul"]), ["İstanbul"])
+
+    def test_long_words_wrap_and_stay_highlighted(self):
+        word = "supercalifragilisticexpialidociously"
+        link = "https://example.com/" + "a" * 70
+        html_text = highlight_snippet_html(clean_snippet(f"see {link} and {word}"), [word])
+        highlighted = re.findall(r"<span[^>]*>(.*?)</span>", html_text)
+        self.assertEqual([text.replace("\u200b", "") for text in highlighted], [word])
+        self.assertIn("https://example.com/aaaaaaaaaa\u200b", html_text)
+        self.assertTrue(all(len(run) <= 30 for run in re.split(r"[\s\u200b]|<[^>]*>", html_text)))
 
     def test_highlight_escapes_html_and_never_matches_inside_entities(self):
         html_text = highlight_snippet_html("<script>alert(1)</script> Tom & Jerry", ["amp", "tom"])
@@ -138,6 +157,7 @@ class TestPhase4GuiHelpers(unittest.TestCase):
         self.assertEqual(split_place("[Page 3] ...some words"), ("Page 3", "...some words"))
         self.assertEqual(split_place("plain words"), ("", "plain words"))
         self.assertEqual(clean_snippet("[Audio WAV 11025Hz 1ch [00:24]] [00:04] hello", True), "hello")
+        self.assertEqual(clean_snippet("...[00:49] lorem [00:50] ipsum", True), "...lorem ipsum")
         # In code "[10:20]" is not a time
         self.assertEqual(clean_snippet("rows[10:20]"), "rows[10:20]")
 
@@ -149,6 +169,10 @@ class TestPhase4GuiHelpers(unittest.TestCase):
         self.assertEqual([p.is_match for p in passages], [False, False, True])
         self.assertEqual(transcript_passages("no timestamps", ["no"]), [])
 
+    def test_transcript_preview_marks_only_lines_with_the_whole_word(self):
+        passages = transcript_passages("[00:01] the person\n[00:02] so true", ["so"])
+        self.assertEqual([(p.text, p.is_match) for p in passages], [("the person", False), ("so true", True)])
+
     def test_document_preview_prefers_passages_with_more_words(self):
         filler = "filler " * 100
         text = f"[Page 1] budget {filler}[Page 2] the final budget {filler}"
@@ -159,6 +183,12 @@ class TestPhase4GuiHelpers(unittest.TestCase):
         # Without matched words the preview is the beginning of the file
         self.assertTrue(document_passages(text, [])[0].text.startswith("budget filler"))
         self.assertEqual(document_passages("", ["budget"]), [])
+
+    def test_document_preview_counts_whole_words_only(self):
+        filler = "filler " * 100
+        text = f"[Page 1] the start of the artistry {filler}[Page 2] modern art"
+        passages = document_passages(text, ["art"])
+        self.assertEqual([p.place for p in passages], ["Page 2"])
 
     def test_open_and_reveal_commands_per_platform(self):
         path = "/home/user/My Docs/report.pdf"

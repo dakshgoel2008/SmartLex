@@ -4,9 +4,12 @@ import html
 import os
 import re
 import time
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Pattern, Sequence, Tuple
+from typing import Iterable, Optional, Sequence, Tuple
+
+from smartlex.core.snippets import find_matches
 
 
 CATEGORY_EXTENSIONS = {
@@ -151,35 +154,36 @@ def describe_file(file_path: str) -> FileDetails:
 HIGHLIGHT_STYLE = "background-color:#FFE37D; color:#151A22; font-weight:600;"
 
 
-def matched_words_pattern(matched_words: Iterable[str]) -> Optional[Pattern[str]]:
-    """Returns a pattern finding words that start with a matched word, or None without words."""
-    # Longest words first so "network" wins over "net" when both matched
-    unique_words = {word.strip().lower() for word in matched_words if word and word.strip()}
-    if not unique_words:
-        return None
-    alternatives = "|".join(re.escape(word) for word in sorted(unique_words, key=len, reverse=True))
-    return re.compile(rf"(?<![0-9A-Za-z])(?:{alternatives})[0-9A-Za-z]*", re.IGNORECASE)
+# 30 characters without a space, then more
+_LONG_RUN_PATTERN = re.compile(r"\S{30}(?=\S)")
 
 
 def highlight_snippet_html(snippet: str, matched_words: Iterable[str]) -> str:
-    """Returns the snippet as escaped HTML with matched query words highlighted."""
+    """Returns the snippet as escaped HTML with the matched words highlighted, and with
+    break points in very long words, such as links, so that they wrap."""
     if not snippet:
         return ""
 
-    word_pattern = matched_words_pattern(matched_words)
-    if word_pattern is None:
-        return html.escape(snippet)
-
+    break_points = [run.end() for run in _LONG_RUN_PATTERN.finditer(snippet)]
     html_pieces = []
     last_end = 0
-    for match in word_pattern.finditer(snippet):
-        html_pieces.append(html.escape(snippet[last_end : match.start()]))
-        html_pieces.append(
-            f'<span style="{HIGHLIGHT_STYLE}">{html.escape(match.group(0))}</span>'
-        )
-        last_end = match.end()
-    html_pieces.append(html.escape(snippet[last_end:]))
+    for match in find_matches(snippet, list(matched_words)):
+        html_pieces.append(_escape(snippet, last_end, match.start, break_points))
+        word = _escape(snippet, match.start, match.end, break_points)
+        html_pieces.append(f'<span style="{HIGHLIGHT_STYLE}">{word}</span>')
+        last_end = match.end
+    html_pieces.append(_escape(snippet, last_end, len(snippet), break_points))
     return "".join(html_pieces)
+
+
+def _escape(text: str, start: int, end: int, break_points: Sequence[int]) -> str:
+    """Escapes text[start:end] for HTML, with an invisible break at the break points in it."""
+    pieces = []
+    for point in break_points[bisect_right(break_points, start) : bisect_right(break_points, end)]:
+        pieces.append(html.escape(text[start:point]))
+        start = point
+    pieces.append(html.escape(text[start:end]))
+    return "\u200b".join(pieces)
 
 
 # "[02:18]" or "[01:02:18]". A closing "]]" is a duration inside a metadata tag, not a position.
@@ -188,9 +192,9 @@ _SNIPPET_TIMESTAMP_PATTERN = re.compile(r"\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\](?
 
 def find_playback_start(snippet: str, matched_words: Sequence[str]) -> Optional[int]:
     """Returns the second of the last timestamp before the first matched word in a snippet."""
-    lower_snippet = snippet.lower()
-    positions = [lower_snippet.find(word.lower()) for word in matched_words]
-    first_match = min((p for p in positions if p >= 0), default=len(snippet))
+    spoken = _SNIPPET_TIMESTAMP_PATTERN.sub(lambda stamp: " " * len(stamp.group()), snippet)
+    matches = find_matches(spoken, matched_words, max_per_word=1)
+    first_match = matches[0].start if matches else len(snippet)
 
     start = None
     for timestamp in _SNIPPET_TIMESTAMP_PATTERN.finditer(snippet):
@@ -231,10 +235,8 @@ def clean_snippet(text: str, has_timestamps: bool = False) -> str:
     """Removes technical notes, and the timestamps in transcripts and subtitles."""
     text = _FILE_NOTE_PATTERN.sub("", text)
     if has_timestamps:
-        text = _SNIPPET_TIMESTAMP_PATTERN.sub("", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    # Invisible break points let very long "words", like links, wrap inside the window.
-    return re.sub(r"(\S{30})(?=\S)", "\\1\u200b", text)
+        text = re.sub(_SNIPPET_TIMESTAMP_PATTERN.pattern + r"\s*", "", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 # Matches the counted progress messages emitted by `processor.process_all_batches()`:

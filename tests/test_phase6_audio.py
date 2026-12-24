@@ -497,6 +497,12 @@ class TestPlayFromTimestamp(unittest.TestCase):
         self.assertEqual(find_playback_start(snippet, ["budget"]), 5)
         self.assertIsNone(find_playback_start("[Audio WAV 1ch [03:30]] budget", ["budget"]))
 
+    def test_starts_at_the_word_not_inside_another_word(self):
+        self.assertEqual(find_playback_start("[00:05] a person spoke [00:09] so we start", ["so"]), 9)
+
+    def test_numbers_in_timestamps_are_not_spoken_words(self):
+        self.assertEqual(find_playback_start("[00:18] intro [01:00] I was 18 then", ["18"]), 60)
+
     def test_player_commands(self):
         self.assertEqual(build_play_command("/usr/bin/mpv", "a.mp3", 42), ["/usr/bin/mpv", "--start=42", "a.mp3"])
         self.assertEqual(build_play_command("/usr/bin/vlc", "a.mp3", 42), ["/usr/bin/vlc", "--start-time=42", "a.mp3"])

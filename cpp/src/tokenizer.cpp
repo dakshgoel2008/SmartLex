@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
+#include <unordered_map>
 
 namespace smartlex {
 
@@ -375,6 +376,95 @@ std::vector<Token> Tokenizer::tokenize(const std::string& raw_text) {
     }
 
     return tokens;
+}
+
+std::vector<WordMatch> Tokenizer::find_words(const std::string& text,
+                                             const std::vector<std::string>& words,
+                                             size_t max_per_word) {
+    // A form or stem shared by several searched words belongs to the first of them.
+    std::unordered_map<std::string, size_t> forms;
+    std::unordered_map<std::string, size_t> stems;
+    std::bitset<256> first_bytes;  // stems keep the first letter, so others cannot match
+    size_t longest = 0;            // stemming takes at most 12 letters off a word
+    for (size_t i = 0; i < words.size(); ++i) {
+        std::string form = normalize_word(words[i]);
+        if (form.empty()) {
+            continue;
+        }
+        first_bytes.set(static_cast<unsigned char>(form[0]));
+        longest = std::max(longest, form.size() + 12);
+        stems.emplace(stem_word(form), i);
+        forms.emplace(std::move(form), i);
+    }
+
+    std::vector<bool> searchable(words.size(), false);
+    for (const auto& [form, word] : forms) searchable[word] = true;
+    for (const auto& [stem, word] : stems) searchable[word] = true;
+    size_t open_words = static_cast<size_t>(std::count(searchable.begin(), searchable.end(), true));
+    std::vector<size_t> kept(words.size(), 0);
+
+    std::vector<WordMatch> matches;
+    std::string current;
+    bool in_word = false;
+    bool wanted = false;  // the word starts like a searched word, so it is read in full
+    size_t start = 0;
+    size_t end = 0;
+    size_t position = 0;
+
+    auto finish_word = [&] {
+        in_word = false;
+        size_t word_position = position++;
+        if (!wanted) {
+            return;
+        }
+        auto found = forms.find(current);
+        bool exact = found != forms.end();
+        if (!exact) {
+            found = stems.find(current);
+            if (found == stems.end()) {
+                found = stems.find(stem_word(current));
+            }
+            if (found == stems.end()) {
+                return;
+            }
+        }
+        size_t word = found->second;
+        if (max_per_word > 0 && kept[word] == max_per_word) {
+            return;
+        }
+        matches.push_back(WordMatch{start, end, word, word_position, exact});
+        if (max_per_word > 0 && ++kept[word] == max_per_word) {
+            --open_words;
+        }
+    };
+
+    size_t pos = 0;
+    size_t chars = 0;
+    uint32_t code_point = 0;
+    while (pos < text.size() && open_words > 0) {
+        size_t char_start = pos;
+        CharKind kind = read_char(text, pos, code_point);
+        if (kind == CharKind::Word) {
+            if (!in_word) {
+                in_word = true;
+                start = chars;
+                current.clear();
+                append_lowercase_char(current, text, char_start, pos, code_point);
+                wanted = first_bytes[static_cast<unsigned char>(current[0])];
+            } else if (wanted) {
+                append_lowercase_char(current, text, char_start, pos, code_point);
+                wanted = current.size() <= longest;
+            }
+            end = chars + 1;
+        } else if (kind == CharKind::Separator && in_word) {
+            finish_word();
+        }
+        ++chars;
+    }
+    if (in_word && open_words > 0) {
+        finish_word();
+    }
+    return matches;
 }
 
 bool Tokenizer::is_stopword(const std::string& word) {

@@ -1,6 +1,5 @@
 import hashlib
 import os
-import re
 import sqlite3
 import stat
 import time
@@ -12,6 +11,8 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from smartlex.core.files import is_online_only
 from smartlex.core.logger import setup_logger
+from smartlex.core.snippets import SNIPPET_LENGTH, make_snippet
+from smartlex.core.text_extraction import has_line_timestamps
 
 logger = setup_logger(__name__)
 
@@ -465,79 +466,8 @@ class CatalogDB:
             )
 
     def generate_snippet(
-        self, path: str, matched_words: List[str], max_length: int = 160
+        self, path: str, matched_words: List[str], max_length: int = SNIPPET_LENGTH
     ) -> str:
-        """
-        Extracts a concise, Google-style context snippet around the first occurrence
-        of any matched query word in the document.
-        """
-        text = self.get_document_text(path)
-        if not text:
-            return ""
-
-        clean_text = " ".join(text.split())
-        if not clean_text:
-            return ""
-
-        lower_text = clean_text.lower()
-        candidate_positions: List[int] = []
-        clean_words = [w.lower().strip() for w in matched_words if w and w.strip()]
-
-        for w in clean_words:
-            idx = lower_text.find(w)
-            if idx != -1:
-                candidate_positions.append(idx)
-
-        if not candidate_positions:
-            return (
-                clean_text[:max_length] + "..."
-                if len(clean_text) > max_length
-                else clean_text
-            )
-
-        # Pick the candidate position whose window covers the most matched query words
-        best_idx = min(candidate_positions)
-        best_coverage = -1
-        for pos in sorted(candidate_positions):
-            w_start = max(0, pos - max_length // 3)
-            w_end = min(len(lower_text), w_start + max_length)
-            window_slice = lower_text[w_start:w_end]
-            coverage = sum(1 for w in clean_words if w in window_slice)
-            if coverage > best_coverage:
-                best_coverage = coverage
-                best_idx = pos
-
-        half_window = max_length // 2
-        start = max(0, best_idx - half_window)
-        end = min(len(clean_text), start + max_length)
-
-        if start > 0:
-            space_idx = clean_text.find(" ", start)
-            if 0 <= space_idx < best_idx:
-                start = space_idx + 1
-                end = min(len(clean_text), start + max_length)
-
-        if end < len(clean_text):
-            # Do not cut the last word in half
-            space_idx = clean_text.rfind(" ", best_idx + 1, end)
-            if space_idx > best_idx:
-                end = space_idx
-
-        snippet = clean_text[start:end].strip()
-        prefix = "..." if start > 0 else ""
-        suffix = "..." if end < len(clean_text) else ""
-        formatted = f"{prefix}{snippet}{suffix}"
-
-        # Prefix the nearest preceding location marker ([02:30], [Page 3], [Sheet: X], ...)
-        marker_pattern = re.compile(
-            r"\[(?:\d{1,2}:\d{2}(?::\d{2})?|Page\s+\d+|Slide\s+\d+|Sheet:\s*[^\]]+|Chapter\s+\d+|OCR)\]"
-        )
-        if start > 0 and not marker_pattern.search(snippet[:25]):
-            preceding_markers = list(marker_pattern.finditer(clean_text[: start + 15]))
-            if preceding_markers:
-                nearest_marker = preceding_markers[-1].group(0)
-                if nearest_marker not in formatted:
-                    formatted = f"{nearest_marker} {formatted}"
-
-        return formatted
+        """Cuts the part of the file's text with the most matched words, for its result card."""
+        return make_snippet(self.get_document_text(path), matched_words, has_line_timestamps(path), max_length)
 

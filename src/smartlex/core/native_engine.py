@@ -1,42 +1,17 @@
 import os
-import re
 import sqlite3
-import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from smartlex.core.catalog import CatalogDB, is_damage
+from smartlex.core.cpp_core import core as _core
 from smartlex.core.logger import setup_logger
-from smartlex.core.text_extraction import has_line_timestamps
+from smartlex.core.text_extraction import LINE_TIMESTAMP_PATTERN, has_line_timestamps
 
 logger = setup_logger(__name__)
 
 
-def _load_cpp_core():
-    """
-    Loads the compiled C++20 extension `_smartlex_core`.
-    If not yet built in a fresh developer checkout, compiles it automatically.
-    """
-    try:
-        from smartlex.core import _smartlex_core
-        return _smartlex_core
-    except ImportError:
-        repo_root = Path(__file__).resolve().parents[3]
-        setup_py = repo_root / "setup.py"
-        if setup_py.exists():
-            logger.info("Building C++20 _smartlex_core extension module...")
-            subprocess.check_call(
-                [sys.executable, str(setup_py), "build_ext", "--inplace"],
-                cwd=str(repo_root),
-            )
-            from smartlex.core import _smartlex_core
-            return _smartlex_core
-        raise
-
-
-_core = _load_cpp_core()
 NativeIndex = _core.NativeIndex
 scan_directories = _core.scan_directories
 tokenize_keywords = _core.tokenize_keywords
@@ -53,10 +28,6 @@ def _clean_text(text: str) -> str:
     They are common in EXIF fields.
     """
     return (text or "")[:MAX_TEXT_LENGTH].replace("\x00", " ")
-
-
-# "[02:18]" or "[01:02:18]" at the start of a transcript or subtitle line.
-_LINE_TIMESTAMP_PATTERN = re.compile(r"^\[(?:\d{1,2}:)?\d{1,2}:\d{2}\]", re.MULTILINE)
 
 
 class SmartLexEngine:
@@ -87,7 +58,7 @@ class SmartLexEngine:
         """
         text = _clean_text(text)
         if has_line_timestamps(path):
-            text = _LINE_TIMESTAMP_PATTERN.sub("", text)
+            text = LINE_TIMESTAMP_PATTERN.sub("", text)
         return self.native_index.add_document(path, text, mtime_ns, file_size)
 
     def add_or_update_document(
