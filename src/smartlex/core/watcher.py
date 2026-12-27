@@ -339,6 +339,8 @@ class RealTimeFileWatcher:
         except Exception as e:
             logger.error(f"[Watcher] Could not extract text from {path}: {e}")
             text = ""  # Still searchable by name, and not tried again until it changes
+        if ocr_engine and get_ocr_engine_id() != ocr_engine:
+            ocr_engine = ""  # The OCR engine failed to start meanwhile; the next sync reads the image again
         self.engine.add_or_update_document(
             path,
             text,

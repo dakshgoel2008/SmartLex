@@ -1,5 +1,6 @@
 """Audio search tests: the background speech pass, its cache, and the catalog columns it uses."""
 
+import importlib.util
 import json
 import os
 import sqlite3
@@ -26,6 +27,7 @@ from media_samples import (
 )
 from smartlex.core import config, fast_speech, media_extractors, processor
 from smartlex.core.catalog import CatalogDB
+from smartlex.core.files import write_path_list
 from smartlex.core.media_extractors import (
     get_asr_engine_id,
     prepare_asr_model,
@@ -97,7 +99,7 @@ class AudioTestCase(unittest.TestCase):
 
     def sync(self, paths, should_cancel=None) -> None:
         batch_file = self.root / "batch.txt"
-        batch_file.write_text("".join(f"{p}\n" for p in paths), encoding="utf-8")
+        write_path_list(batch_file, [str(p) for p in paths])
         process_all_batches([str(batch_file)], engine=self.engine, should_cancel=should_cancel)
 
     def search_paths(self, query: str):
@@ -128,6 +130,19 @@ class TestAsrPass(AudioTestCase):
         self.sync([wav])
         self.sync([wav])
         self.assertEqual(self.transcribed, [str(wav)])
+
+    def test_recordings_are_not_transcribed_again_for_a_patch_release_of_the_engine(self):
+        meeting = self.make_wav("meeting")
+        with mock.patch.object(processor, "get_asr_engine_id", return_value="faster-whisper-1.2-small"):
+            self.sync([meeting])
+            # As SmartLex saved it before 2.3, with the patch release in the name
+            with self.engine.catalog._connect() as conn:
+                conn.execute("UPDATE documents SET asr_engine = 'faster-whisper-1.2.1-small'")
+                conn.execute("UPDATE transcripts SET asr_engine = 'faster-whisper-1.2.1-small'")
+            copy = self.make_wav("meeting copy")
+            self.sync([meeting, copy])
+        self.assertEqual(self.transcribed, [str(meeting)])
+        self.assertEqual(sorted(self.search_paths("quarterly budget")), sorted([str(meeting), str(copy)]))
 
     def test_identical_copies_are_transcribed_once(self):
         first = self.make_wav("meeting")
@@ -577,8 +592,13 @@ class TestPlayFromTimestamp(unittest.TestCase):
         self.assertEqual(find_playback_start("[00:18] intro [01:00] I was 18 then", ["18"]), 60)
 
     def test_player_commands(self):
-        self.assertEqual(build_play_command("/usr/bin/mpv", "a.mp3", 42), ["/usr/bin/mpv", "--start=42", "a.mp3"])
-        self.assertEqual(build_play_command("/usr/bin/vlc", "a.mp3", 42), ["/usr/bin/vlc", "--start-time=42", "a.mp3"])
+        # A second early, as times are rounded; mpv shows a window, so a song can be stopped.
+        self.assertEqual(
+            build_play_command("/usr/bin/mpv", "a.mp3", 42),
+            ["/usr/bin/mpv", "--player-operation-mode=pseudo-gui", "--start=41", "a.mp3"],
+        )
+        self.assertEqual(build_play_command("/usr/bin/vlc", "a.mp3", 42), ["/usr/bin/vlc", "--start-time=41", "a.mp3"])
+        self.assertEqual(build_play_command("/usr/bin/vlc", "a.mp3", 0), ["/usr/bin/vlc", "--start-time=0", "a.mp3"])
 
 
 class TestAsrCatalogStorage(AudioTestCase):
@@ -719,6 +739,10 @@ class TestUpdateFromOlderVersions(AudioTestCase):
         extract.assert_not_called()
 
 
+# The length of a recording is read with PyAV.
+needs_audio_extra = unittest.skipUnless(importlib.util.find_spec("av"), "needs the [audio] extra")
+
+
 class TestSongsTranscribedAgain(AudioTestCase):
     """Before 2.3, most singing was not transcribed. Recordings with few words are transcribed once more."""
 
@@ -734,6 +758,7 @@ class TestSongsTranscribedAgain(AudioTestCase):
         conn.execute(f"PRAGMA user_version = {version}")
         conn.close()
 
+    @needs_audio_extra
     def test_recordings_with_few_words_a_minute_are_transcribed_again_once(self):
         song = self.make_wav("song", seconds=120)
         instrumental = self.make_wav("instrumental", seconds=30)
@@ -753,6 +778,7 @@ class TestSongsTranscribedAgain(AudioTestCase):
         self.sync([song, instrumental, talk])
         self.assertEqual(len(self.transcribed), 2)
 
+    @needs_audio_extra
     def test_line_timestamps_are_not_counted_as_words(self):
         song = self.make_wav("song", seconds=60)
         # 40 words in a minute, or 80 if each timestamp counted as a word.
@@ -761,6 +787,7 @@ class TestSongsTranscribedAgain(AudioTestCase):
         self.sync([song])
         self.assertEqual(self.transcribed, [str(song)])
 
+    @needs_audio_extra
     def test_copies_are_transcribed_again_once(self):
         song = self.make_wav("song", seconds=60)
         copy = self.root / "copy.wav"
@@ -772,6 +799,7 @@ class TestSongsTranscribedAgain(AudioTestCase):
         self.assertEqual(len(self.transcribed), 1)
         self.assertEqual(sorted(self.search_paths("quarterly budget")), [str(copy), str(song)])
 
+    @needs_audio_extra
     def test_copy_is_transcribed_again_when_the_other_copy_is_gone(self):
         gone = self.make_wav("gone", seconds=60)
         song = self.root / "song.wav"

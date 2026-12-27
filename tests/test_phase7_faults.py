@@ -16,11 +16,18 @@ from pathlib import Path
 from unittest import mock
 
 from smartlex import cli
-from smartlex.core import config, files, processor, recording, removal, speech_models
+from smartlex.core import config, files, processor, recording, removal, scanner, speech_models
 from smartlex.core import watcher as watcher_module
 from smartlex.core.catalog import CatalogDB
+from smartlex.core.files import write_path_list
 from smartlex.core.native_engine import NativeIndex, SmartLexEngine
-from smartlex.core.text_extraction import extract_text_from_file
+from smartlex.core.text_extraction import (
+    AUDIO_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    extract_text_from_file,
+)
 from smartlex.core.watcher import RealTimeFileWatcher
 
 
@@ -43,7 +50,7 @@ class FaultTestCase(unittest.TestCase):
 
     def sync(self, engine: SmartLexEngine) -> None:
         batch_file = self.root / "batch.txt"
-        batch_file.write_text("".join(f"{path}\n" for path in self.docs.iterdir()), encoding="utf-8")
+        write_path_list(batch_file, [str(path) for path in self.docs.iterdir()])
         processor.process_all_batches([str(batch_file)], engine=engine)
 
 
@@ -72,6 +79,54 @@ class TestDamagedFiles(FaultTestCase):
         self.assertFalse(engine.load())
         self.sync(engine)
         self.assertEqual(engine.search_paths("apple"), [self.note])
+
+    def index_in_the_old_format(self) -> bytearray:
+        """An index as SmartLex 2.1 saved it: format 2, without a checksum to notice damage."""
+        words = ["plan", "budget", "café", "नमस्ते", "harbour"]
+        for i in range(40):
+            rng = random.Random(i)
+            self.write(f"n{i}.txt", " ".join(rng.choice(words) for _ in range(30)))
+        self.sync(self.engine)
+        self.assertTrue(self.engine.save())
+        old = bytearray(self.index_file.read_bytes()[:-8])
+        old[4:8] = (2).to_bytes(4, "little")
+        return old
+
+    def test_damaged_old_index_is_rejected_or_searched_without_errors(self):
+        healthy = self.index_in_the_old_format()
+        self.index_file.write_bytes(healthy)
+        self.assertTrue(NativeIndex().load_binary(str(self.index_file)))
+
+        rng = random.Random(2)
+        for _ in range(400):
+            damaged = bytearray(healthy)
+            for _ in range(rng.randint(1, 4)):
+                damaged[rng.randrange(8, len(damaged))] = rng.randrange(256)
+            self.index_file.write_bytes(damaged)
+            index = NativeIndex()
+            if index.load_binary(str(self.index_file)):
+                for query in ("plan", "budget café", '"plan budget"', "नमस्ते", "-plan budget", "ext:txt"):
+                    index.search(query, 10)
+                    index.search_paths(query, 10)
+                index.suggest_autocomplete("pl", 5)
+                for path in index.get_all_paths()[:3]:
+                    index.get_document_keywords(path, 5)
+
+    @unittest.skipIf(sys.platform == "win32", "peak memory is read with the resource module")
+    def test_damaged_sizes_in_an_index_never_take_much_memory(self):
+        import resource
+
+        healthy = self.index_in_the_old_format()
+        # The number of documents, then the length of the first path, each claiming 2 GB.
+        for at in (24, 32):
+            damaged = bytearray(healthy)
+            damaged[at:at + 4] = (0x7FFFFFF0).to_bytes(4, "little")
+            self.index_file.write_bytes(damaged)
+            before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            self.assertFalse(NativeIndex().load_binary(str(self.index_file)))
+            grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+            # Linux counts kilobytes, macOS bytes; 200 MB in either unit is far below 2 GB.
+            self.assertLess(grown * (1 if sys.platform == "darwin" else 1024), 200 * 1024 * 1024)
 
     def test_damaged_catalog_is_replaced(self):
         catalog_file = self.root / "catalog.db"
@@ -280,6 +335,19 @@ class TestOddContents(FaultTestCase):
         self.assertFalse(NativeIndex().load_binary(str(self.docs)))
 
 
+class TestOddNames(FaultTestCase):
+    @unittest.skipIf(sys.platform == "win32", "Windows file names cannot hold line breaks")
+    def test_names_with_line_breaks_are_indexed_and_stay_indexed(self):
+        names = ["line\nbreak.txt", "carriage\rreturn.txt"]
+        for name in names:
+            self.write(name, "lighthouse keeper")
+        with mock.patch.object(scanner, "get_available_drives", return_value=[str(self.docs)]):
+            for _ in range(2):
+                batch_files = scanner.scan_all_drives([".txt"], 2, str(self.root / "batches"))
+                processor.process_all_batches(batch_files, engine=self.engine)
+                self.assertCountEqual(self.engine.search_paths("keeper"), [str(self.docs / name) for name in names])
+
+
 class TestLargeFileHash(FaultTestCase):
     def test_large_files_are_recognised_by_samples(self):
         path = self.docs / "movie.mp4"
@@ -302,6 +370,14 @@ class TestPrivacy(unittest.TestCase):
             importlib.reload(smartlex)
             self.assertEqual(os.environ["ORT_DISABLE_TELEMETRY"], "1")
             self.assertEqual(os.environ["HF_HUB_DISABLE_TELEMETRY"], "1")
+
+
+class TestFormats(unittest.TestCase):
+    def test_every_kind_of_image_recording_and_subtitle_that_can_be_read_is_looked_for(self):
+        formats = set(config.DEFAULT_CONFIG["SUPPORTED_FORMATS"])
+        readable = IMAGE_EXTENSIONS | AUDIO_EXTENSIONS | VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
+        self.assertEqual(readable - formats, set())
+        self.assertIn(".htm", formats)
 
 
 class TestUpdateFromOlderVersion(FaultTestCase):
@@ -351,6 +427,41 @@ class TestUpdateFromOlderVersion(FaultTestCase):
         self.assertEqual(self.sync_with_pdf_reader(new_texts), [])
         self.assertEqual(self.engine.search_paths("profile"), [joined])
         self.assertEqual(self.engine.search_paths("apple"), [note])
+
+    def test_documents_split_into_other_words_before_2_3_are_read_again_once(self):
+        paths = {name: self.write(name, "words") for name in ("letter.docx", "deck.pptx", "page.htm", "note.txt", "a.pdf")}
+        self.sync_with_pdf_reader({})
+        with self.engine.catalog._connect() as conn:
+            conn.execute("PRAGMA user_version = 5")
+
+        read_again = sorted(paths[name] for name in ("letter.docx", "deck.pptx", "page.htm"))
+        self.assertEqual(sorted(self.sync_with_pdf_reader({})), read_again)
+        self.assertEqual(self.sync_with_pdf_reader({}), [])
+        self.assertEqual(sorted(self.engine.search_paths("words")), sorted([paths["note.txt"], paths["page.htm"]]))
+
+    def test_page_markers_indexed_before_2_3_leave_the_index_without_reading_files(self):
+        report = self.write("report.pdf", "pdf")
+        text = "[Page 1] the quarterly\n[Page 2] budget"
+        self.sync_with_pdf_reader({report: text})
+        with self.engine.catalog._connect() as conn:
+            conn.execute("PRAGMA user_version = 5")
+        self.engine.native_index.add_document(report, text, *CatalogDB.stat_file(report))
+        self.assertEqual(self.engine.search_paths("page"), [report])
+
+        self.assertEqual(self.sync_with_pdf_reader({report: text}), [])
+        self.assertEqual(self.engine.search_paths("page"), [])
+        self.assertEqual(self.engine.search_paths('"quarterly budget"'), [report])
+
+    def test_only_files_with_labels_in_their_old_index_are_indexed_again(self):
+        def split_differently(name, text, version=5):
+            return processor._was_split_differently_by_old_version(f"/files/{name}", version, lambda: text)
+
+        self.assertTrue(split_differently("song.mp3", "Title: Harbour Song\n[00:01] words"))
+        self.assertTrue(split_differently("photo.jpg", "[Image JPEG 640x480]"))
+        self.assertTrue(split_differently("deck.pdf", "[Page 1] words"))
+        self.assertFalse(split_differently("talk.mp3", "[00:01] words"))
+        self.assertFalse(split_differently("notes.txt", "[Page 1] Title: words"))
+        self.assertFalse(split_differently("deck.pdf", "[Page 1] words", version=6))
 
     def test_a_file_read_again_keeps_its_text_if_none_is_found(self):
         joined = self.write("joined.pdf", "pdf")
@@ -760,6 +871,64 @@ class TestRemoval(unittest.TestCase):
         self.assertFalse(own_model.exists())
         self.assertTrue(other_model.exists())
         self.assertTrue(document.exists())
+
+    def test_other_files_in_the_data_folder_are_kept(self):
+        own = [self.put(self.data_dir / name) for name in ("index.slex", "smartlex_catalog.db-wal", "recent_searches.json.tmp")]
+        own.append(self.put(self.data_dir / "logs" / "search_engine.log"))
+        note = self.put(self.data_dir / "my_notes.txt")
+        photo = self.put(self.data_dir / "photos" / "beach.jpg")
+
+        self.assertEqual(removal.delete_all(removal.find_app_data()), [])
+        self.assertEqual([path for path in own if path.exists()], [])
+        self.assertTrue(note.exists() and photo.exists())
+
+    def test_paths_set_by_mistake_never_delete_files_of_the_user(self):
+        documents = self.root / "Documents"
+        letter = self.put(documents / "letter.docx")
+        settings = documents / "settings.json"
+        settings.write_text('{"theme": "dark"}', encoding="utf-8")
+        mistakes = {"INDEX_FILE": str(letter), "CATALOG_FILE": str(documents), "AUTOCOMPLETE_FILE": str(settings)}
+        config.CONFIG_FILE.write_text(json.dumps(mistakes), encoding="utf-8")
+        self.assertEqual(removal.delete_all(removal.find_app_data()), [])
+        self.assertTrue(letter.exists() and settings.exists())
+
+        # The files SmartLex really keeps somewhere else are deleted.
+        elsewhere = self.root / "elsewhere"
+        index = elsewhere / "my.slex"
+        NativeIndex().save_binary(str(self.put(index)))
+        CatalogDB(str(elsewhere / "my.db"))
+        sides = [self.put(elsewhere / "my.db-wal"), self.put(elsewhere / "my.db-shm")]
+        words = elsewhere / "words.json"
+        words.write_text('["budget", "forecast"]', encoding="utf-8")
+        kept = self.put(elsewhere / "notes.txt")
+        paths = {"INDEX_FILE": str(index), "CATALOG_FILE": str(elsewhere / "my.db"), "AUTOCOMPLETE_FILE": str(words)}
+        config.CONFIG_FILE.write_text(json.dumps(paths), encoding="utf-8")
+        self.assertEqual(removal.delete_all(removal.find_app_data()), [])
+        self.assertEqual([path.name for path in elsewhere.iterdir()], [kept.name])
+        self.assertFalse(any(side.exists() for side in sides))
+
+    @unittest.skipIf(sys.platform == "win32", "making links needs extra rights on Windows")
+    def test_links_are_removed_without_touching_what_they_point_to(self):
+        pictures = self.root / "Pictures"
+        photo = self.put(pictures / "beach.jpg")
+        for other_file in (False, True):
+            self.put(self.data_dir / "index.slex")
+            if other_file:
+                self.put(self.data_dir / "my_notes.txt")
+            (self.data_dir / "logs").symlink_to(pictures, target_is_directory=True)
+            self.assertEqual(removal.delete_all(removal.find_app_data()), [])
+            self.assertTrue(photo.exists())
+            self.assertFalse((self.data_dir / "logs").is_symlink())
+
+    @unittest.skipIf(sys.platform == "win32", "making links needs extra rights on Windows")
+    def test_a_linked_data_folder_loses_only_the_files_of_smartlex(self):
+        real_folder = self.root / "data_elsewhere"
+        index = self.put(real_folder / "index.slex")
+        note = self.put(real_folder / "my_notes.txt")
+        self.data_dir.symlink_to(real_folder, target_is_directory=True)
+        self.assertEqual(removal.delete_all(removal.find_app_data()), [])
+        self.assertFalse(index.exists())
+        self.assertTrue(note.exists() and self.data_dir.is_symlink())
 
     def test_file_that_cannot_be_deleted_is_reported(self):
         stuck = self.put(self.root / "stuck.db")

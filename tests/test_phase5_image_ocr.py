@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 from smartlex.core import media_extractors, processor
 from smartlex.core.catalog import CatalogDB
+from smartlex.core.files import write_path_list
 from smartlex.core.media_extractors import (
     extract_text_image,
     get_ocr_engine_id,
@@ -24,6 +25,7 @@ from smartlex.core.media_extractors import (
 )
 from smartlex.core.native_engine import NativeIndex, SmartLexEngine, scan_directories, tokenize_keywords
 from smartlex.core.processor import process_all_batches, process_files_parallel, run_ocr_pass
+from smartlex.core.watcher import RealTimeFileWatcher
 from smartlex.gui.result_formatting import parse_indexing_progress
 
 
@@ -67,7 +69,7 @@ class ImageTestCase(unittest.TestCase):
 
     def write_batch_file(self, paths) -> str:
         batch = self.root / "batch.txt"
-        batch.write_text("\n".join(str(p) for p in paths), encoding="utf-8")
+        write_path_list(batch, [str(p) for p in paths])
         return str(batch)
 
 
@@ -329,6 +331,14 @@ class TestOcrPreparation(ImageTestCase):
         self.assertEqual(len(seen), 3)
         self.assertIn("[Page 3] word", text)
 
+    def test_blank_pages_of_a_scan_still_count_in_the_page_numbers(self):
+        path = self.root / "scan.tiff"
+        pages = [render_text(["first"]), Image.new("RGB", (900, 260), "white"), render_text(["third"])]
+        pages[0].save(path, save_all=True, append_images=pages[1:])
+        text, seen = self.capture_recognized_images(path)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(text, "[Page 1] word\n[Page 3] word")
+
     def test_animated_gif_reads_first_frame_only(self):
         path = self.root / "anim.gif"
         frames = [render_text([f"frame {n}"]) for n in range(5)]
@@ -414,6 +424,41 @@ class TestTwoPhaseIndexing(ImageTestCase):
         self.sync(paths)
         self.assertEqual(len(self.ocr_calls), 3)
         self.assertEqual(len(self.engine.search("invoice")), 3)
+
+    def test_images_are_not_read_again_for_a_patch_release_of_the_ocr_engine(self):
+        paths = [self.make_image(f"scan{n}.png") for n in range(3)]
+        register_ocr_backend(None)
+        read = []
+
+        def sync_with_rapidocr(version):
+            with mock.patch.object(media_extractors, "_installed_rapidocr_version", return_value=version), \
+                    mock.patch.object(media_extractors, "_rapidocr_failed", False), \
+                    mock.patch.object(processor, "run_image_ocr", side_effect=lambda path: read.append(path) or "text"):
+                self.sync(paths)
+
+        sync_with_rapidocr("3.10.1")
+        # Two installs of SmartLex with different patch releases take turns.
+        sync_with_rapidocr("3.10.0")
+        sync_with_rapidocr("3.10.1")
+        # As SmartLex saved it before 2.3, with the patch release in the name
+        with self.engine.catalog._connect() as conn:
+            conn.execute("UPDATE documents SET ocr_engine = 'rapidocr-3.10.1'")
+        sync_with_rapidocr("3.10.0")
+        self.assertEqual(len(read), 3)
+
+        sync_with_rapidocr("3.11.0")
+        self.assertEqual(len(read), 6)
+
+    def test_image_saved_while_the_ocr_engine_fails_to_start_is_read_again_later(self):
+        path = self.make_image("whiteboard.png")
+        watcher = RealTimeFileWatcher(self.engine, [str(self.root)], [".png"])
+        with mock.patch("smartlex.core.watcher.get_ocr_engine_id", side_effect=["rapidocr-3.10", ""]), \
+                mock.patch("smartlex.core.watcher.extract_text_from_file", return_value="[Image PNG 200x100]"):
+            self.assertTrue(watcher._index_file(str(path)))
+        self.assertEqual(self.engine.catalog.get_ocr_engines()[str(path)], "")
+
+        self.sync([path])
+        self.assertEqual(self.ocr_calls, [str(path)])
 
     def test_cancel_keeps_finished_images_and_resumes_later(self):
         paths = [self.make_image(f"batch{n}.png") for n in range(10)]

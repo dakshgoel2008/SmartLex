@@ -1,6 +1,6 @@
 """The panel beside the results: what the selected file says around the match, and its actions."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PyQt5.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, pyqtSignal
 from PyQt5.QtGui import QImage, QImageReader, QPixmap
@@ -64,6 +64,8 @@ class PreviewPanel(QFrame):
         self.setMinimumWidth(400)
         self._shown = None
         self._path = ""
+        self._main_action: Optional[Callable[[], None]] = None
+        self._player: Optional[str] = None
         self._picture: Optional[QLabel] = None
         self._picture_signals = _PictureSignals()
         self._picture_signals.loaded.connect(self._show_picture)
@@ -93,6 +95,8 @@ class PreviewPanel(QFrame):
 
         category = get_file_category(path)
         self._path = path
+        self._player = find_media_player() if category in ("audio", "video") else None
+        self._main_action = None
         self._picture = None
         clear_layout(self._layout)
 
@@ -134,13 +138,14 @@ class PreviewPanel(QFrame):
         return heading
 
     def _build_actions(self, path: str, category: str, passages: List[Passage]) -> QWidget:
-        start = next((p.start_seconds for p in passages if p.is_match), None)
-        if start is not None and category in ("audio", "video") and find_media_player():
+        start = next((p.start_seconds for p in passages if p.is_start), None)
+        if start is not None and category in ("audio", "video") and self._player:
             main_button = IconButton("play", f"Play from {format_clock(start)}", "Primary", "on_accent")
-            main_button.clicked.connect(lambda: self.play_requested.emit(path, start))
+            self._main_action = lambda: self.play_requested.emit(path, start)
         else:
             main_button = IconButton("open", "Open", "Primary", "on_accent")
-            main_button.clicked.connect(lambda: self.open_requested.emit(path))
+            self._main_action = lambda: self.open_requested.emit(path)
+        main_button.clicked.connect(self._main_action)
 
         reveal_button = IconButton("folder", "Show in folder")
         reveal_button.clicked.connect(lambda: self.reveal_requested.emit(path))
@@ -150,12 +155,18 @@ class PreviewPanel(QFrame):
         copy_button.clicked.connect(lambda: self.copy_requested.emit(path))
 
         actions = QWidget()
-        row = QHBoxLayout(actions)
-        row.setContentsMargins(0, 0, 0, 0)
+        column = QVBoxLayout(actions)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
+        row = QHBoxLayout()
         row.setSpacing(8)
         for button in (main_button, reveal_button, copy_button):
             row.addWidget(button)
         row.addStretch()
+        column.addLayout(row)
+        if start is not None and category in ("audio", "video") and not self._player:
+            # Default players cannot start at a given second, so "Open" plays from the beginning.
+            column.addWidget(make_label(f"To play from {format_clock(start)}, install VLC or mpv.", "Hint", wrap=True))
         return actions
 
     def _build_passages(self, passages: List[Passage], matched_words: List[str], category: str) -> QWidget:
@@ -190,7 +201,7 @@ class PreviewPanel(QFrame):
         row.setSpacing(10)
 
         if place_width:
-            if passage.start_seconds is not None and find_media_player():
+            if passage.start_seconds is not None and self._player:
                 place = QPushButton(passage.place)
                 place.setObjectName("TimeLink")
                 place.setCursor(Qt.PointingHandCursor)
@@ -208,6 +219,13 @@ class PreviewPanel(QFrame):
         text.setTextInteractionFlags(Qt.TextSelectableByMouse)
         row.addWidget(text, stretch=1)
         return frame
+
+    def press_main_button(self, path: str) -> bool:
+        """Does what the main button does, such as playing from the matched words, if `path` is shown."""
+        if path != self._path or self._main_action is None:
+            return False
+        self._main_action()
+        return True
 
     def _add_picture(self, path: str) -> None:
         self._picture = QLabel()

@@ -1,10 +1,11 @@
 """Finds the searched words in a file's text, and cuts the snippet shown on its result card."""
 
 import re
-from typing import Dict, List, NamedTuple, Pattern, Sequence, Tuple
+from re import Match as Match_
+from typing import Dict, List, NamedTuple, Optional, Pattern, Sequence, Tuple
 
 from smartlex.core.cpp_core import core
-from smartlex.core.text_extraction import LINE_TIMESTAMP_PATTERN
+from smartlex.core.text_extraction import FILE_NOTE_PATTERN, LINE_TIMESTAMP_PATTERN
 
 # Enough to choose the best place; more would only slow down very long files.
 MAX_MATCHES_PER_WORD = 5_000
@@ -45,7 +46,8 @@ def find_matches(text: str, words: Sequence[str], max_per_word: int = MAX_MATCHE
 
 def best_group(matches: Sequence[Match], length: int) -> Tuple[int, int]:
     """Returns the slice of matches, within `length` characters, with the most different words,
-    then the most of them side by side, then the most exact forms. The first one wins ties."""
+    then the most of them side by side, then the most exact forms, then the different words
+    closest together. The first one wins ties."""
     # side_by_side[i] counts neighbouring pairs of different words among matches[:i + 1]
     side_by_side = [0]
     for before, after in zip(matches, matches[1:]):
@@ -62,7 +64,12 @@ def best_group(matches: Sequence[Match], length: int) -> Tuple[int, int]:
             if matches[last].exact:
                 _count(exact_words, matches[last].word, 1)
             last += 1
-        score = (len(words), side_by_side[last - 1] - side_by_side[first], len(exact_words))
+        score = (
+            len(words),
+            side_by_side[last - 1] - side_by_side[first],
+            len(exact_words),
+            -_span_of_all_words(matches, first, last, len(words)),
+        )
         if best_score is None or score > best_score:
             best, best_score = (first, last), score
         _count(words, match.word, -1)
@@ -71,10 +78,31 @@ def best_group(matches: Sequence[Match], length: int) -> Tuple[int, int]:
     return best
 
 
+def _span_of_all_words(matches: Sequence[Match], first: int, last: int, word_count: int) -> int:
+    """Characters from matches[first] until each different word of matches[first:last] was seen,
+    so that "Harbour Song ... the harbour lights" loses to "the harbour lights"."""
+    seen = set()
+    for index in range(first, last):
+        seen.add(matches[index].word)
+        if len(seen) == word_count:
+            return matches[index].end - matches[first].start
+    return matches[last - 1].end - matches[first].start
+
+
 def _count(counts: Dict[int, int], word: int, change: int) -> None:
     counts[word] = counts.get(word, 0) + change
     if not counts[word]:
         del counts[word]
+
+
+def best_matches(text: str, words: Sequence[str], has_timestamps: bool = False, length: int = SNIPPET_LENGTH) -> List[Match]:
+    """The matches at the place with the most searched words: the place a snippet shows and a
+    recording plays from."""
+    matches = find_matches(hide_line_timestamps(text) if has_timestamps else text, words)
+    if not matches:
+        return []
+    first, last = best_group(matches, length)
+    return matches[first:last]
 
 
 def hide_line_timestamps(text: str) -> str:
@@ -85,13 +113,17 @@ def hide_line_timestamps(text: str) -> str:
 def make_snippet(text: str, words: Sequence[str], has_timestamps: bool = False, length: int = SNIPPET_LENGTH) -> str:
     """Cuts about `length` characters around the place with the most searched words, after
     the page or time it is on, like "[Page 3] ...the final budget...". Spaces become single."""
-    matches = find_matches(hide_line_timestamps(text) if has_timestamps else text, words)
-    if not matches:
+    group = best_matches(text, words, has_timestamps, length)
+    if not group:
         return _beginning(text, length)
 
-    first, last = best_group(matches, length)
-    group_start, group_end = matches[first].start, matches[last - 1].end
+    group_start, group_end = group[0].start, group[-1].end
     before_start = max(0, group_start - 4 * length)
+    line = _last_marker(text, group_start, LINE_TIMESTAMP_PATTERN) if has_timestamps else None
+    if line is not None:
+        # The snippet of a recording starts in the line its words were said in, so its time is theirs.
+        before_start = max(before_start, line.end())
+    starts_line = line is not None and before_start == line.end()
     after_end = group_end + 4 * length
     before = " ".join(text[before_start:group_start].split())
     whole_group = " ".join(text[group_start:group_end].split())
@@ -105,20 +137,23 @@ def make_snippet(text: str, words: Sequence[str], has_timestamps: bool = False, 
     after_part = _head(after, room - min(len(before), room // 3))
     before_part = _tail(before, room - len(after_part))
     before_part = _without_cut_marker(before, before_part, _TIME if has_timestamps else _PLACE)
+    before_part = _without_cut_marker(before, before_part, FILE_NOTE_PATTERN)
 
     snippet = group
     if before_part:
         snippet = before_part + (" " if text[group_start - 1].isspace() else "") + snippet
     if after_part:
         snippet += (" " if text[group_end].isspace() else "") + after_part
-    if len(before_part) < len(before) or _NOT_SPACE.search(text, 0, before_start):
+    # A note about the file is left out without a mark, as cards never show it.
+    skipped = FILE_NOTE_PATTERN.sub("", before[: len(before) - len(before_part)])
+    if _NOT_SPACE.search(skipped) or (not starts_line and _NOT_SPACE.search(text, 0, before_start)):
         snippet = "..." + snippet
     if len(group) < len(whole_group) or len(after_part) < len(after) or _NOT_SPACE.search(text, after_end):
         snippet += "..."
 
     marker = _last_marker(text, group_start, LINE_TIMESTAMP_PATTERN if has_timestamps else _PLACE)
-    if marker and marker not in snippet:
-        snippet = f"{marker} {snippet}"
+    if marker is not None and marker.group() not in snippet:
+        snippet = f"{marker.group()} {snippet}"
     return snippet
 
 
@@ -159,13 +194,13 @@ def _without_cut_marker(before: str, before_part: str, marker_pattern: Pattern[s
     return before_part
 
 
-def _last_marker(text: str, end: int, marker_pattern: Pattern[str]) -> str:
-    """Returns the last marker, such as "[Page 3]", that ends before `end`."""
+def _last_marker(text: str, end: int, marker_pattern: Pattern[str]) -> Optional[Match_]:
+    """Returns the last marker, such as "[Page 3]", that ends before `end`, or None."""
     start, reach = end, 2_000
     while start > 0:
         start = max(0, start - reach)
-        markers = marker_pattern.findall(text, start, end)
+        markers = list(marker_pattern.finditer(text, start, end))
         if markers:
             return markers[-1]
         reach *= 8
-    return ""
+    return None

@@ -1,10 +1,10 @@
 """Picks the parts of a file's text worth showing in the preview panel. Qt-free."""
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from typing import List, NamedTuple, Optional, Sequence
 
-from smartlex.core.snippets import find_matches
+from smartlex.core.snippets import best_matches, find_matches
 from smartlex.gui.result_formatting import clean_snippet, format_clock
 
 # Very long files are previewed from their beginning only, to keep the panel instant.
@@ -21,24 +21,40 @@ class Passage(NamedTuple):
     place: str = ""  # "12:41", "Page 3" or ""
     start_seconds: Optional[int] = None
     is_match: bool = False
+    is_start: bool = False  # the line a recording plays from
 
 
 def transcript_passages(text: str, matched_words: Sequence[str]) -> List[Passage]:
-    """Returns the best matching spoken line with the lines around it, then other matches."""
-    lines = []
-    for hours, minutes, seconds, words in _TIMED_LINE.findall(text[:MAX_TEXT_LENGTH]):
+    """Returns the line to play from, where the searched words were said as the snippet shows them,
+    with the lines around it, then other lines with as many of the words."""
+    text = text[:MAX_TEXT_LENGTH]
+    lines, starts, ends = [], [], []
+    for line in _TIMED_LINE.finditer(text):
+        hours, minutes, seconds, words = line.groups()
         start = int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)
         lines.append(Passage(words.strip(), format_clock(start), start))
+        starts.append(line.start())
+        ends.append(line.end())
 
     scores = [_count_matched_words(line.text, matched_words) for line in lines]
     best_score = max(scores, default=0)
     if best_score == 0:
         return [_shorten(line, []) for line in lines[:8]]
 
-    best = scores.index(best_score)
-    shown = set(range(max(0, best - 2), min(len(lines), best + 4)))
+    # Words found only in the tags, such as the title, have no line to play from.
+    group = best_matches(text, matched_words, has_timestamps=True)
+    index = bisect_right(starts, group[0].start) - 1 if group else -1
+    start_line = index if index >= 0 and group[0].start < ends[index] else None
+
+    center = start_line if start_line is not None else scores.index(best_score)
+    shown = set(range(max(0, center - 2), min(len(lines), center + 4)))
     shown.update([i for i, score in enumerate(scores) if score == best_score][:MAX_PASSAGES])
-    return [_shorten(lines[i], matched_words)._replace(is_match=scores[i] == best_score) for i in sorted(shown)]
+    return [
+        _shorten(lines[i], matched_words)._replace(
+            is_match=scores[i] == best_score or i == start_line, is_start=i == start_line
+        )
+        for i in sorted(shown)
+    ]
 
 
 def document_passages(text: str, matched_words: Sequence[str], with_places: bool = True) -> List[Passage]:

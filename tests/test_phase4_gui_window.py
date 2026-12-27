@@ -1,8 +1,12 @@
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -11,13 +15,61 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PyQt5 import sip
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import QEvent, Qt, QTimer
     from PyQt5.QtTest import QTest
-    from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
+    from PyQt5.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton
 
     PYQT5_AVAILABLE = True
 except ImportError:
     PYQT5_AVAILABLE = False
+
+
+@unittest.skipUnless(PYQT5_AVAILABLE, "PyQt5 is not installed")
+class TestRemovalLaunch(unittest.TestCase):
+    def test_removal_is_a_normal_child_with_its_output_in_a_temporary_log(self):
+        from smartlex.gui import data_removal
+
+        hangup = getattr(signal, "SIGHUP", None)
+        before = signal.getsignal(hangup) if hangup is not None else None
+        for with_models in (True, False):
+            with mock.patch.object(data_removal.subprocess, "Popen") as popen:
+                data_removal.start_removal(with_models)
+            (command,), options = popen.call_args
+            log = Path(options["stdout"].name)
+            self.addCleanup(log.unlink, missing_ok=True)
+            self.assertEqual(command[-1], data_removal.REMOVE_DATA if with_models else data_removal.KEEP_MODELS)
+            self.assertNotIn("start_new_session", options)
+            self.assertEqual((options["stdin"], options["stderr"]), (subprocess.DEVNULL, subprocess.STDOUT))
+            self.assertEqual(log.parent, Path(tempfile.gettempdir()))
+            self.assertTrue(log.name.startswith("smartlex-removal-"))
+        if hangup is not None:
+            self.assertEqual(signal.getsignal(hangup), before)
+
+    @unittest.skipIf(sys.platform == "win32", "needs a terminal of its own, which Windows does not have")
+    def test_removal_finishes_when_the_terminal_that_started_smartlex_closes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "removed"
+            # SmartLex runs as the only program of a terminal, starts the removal and closes at once.
+            script = (
+                "import os, pty, sys\n"
+                "from smartlex.gui.data_removal import _start_outliving_this_window\n"
+                "pid, fd = pty.fork()\n"
+                "if pid == 0:\n"
+                f"    _start_outliving_this_window([sys.executable, '-c', \"import time; time.sleep(1); open({str(marker)!r}, 'w')\"], dict(os.environ))\n"
+                "    os._exit(0)\n"
+                "try:\n"
+                "    while os.read(fd, 1024): pass\n"
+                "except OSError:\n"
+                "    pass\n"
+                "os.waitpid(pid, 0)\n"
+            )
+            # The removal writes its log to the temporary folder; this one is removed after the test.
+            subprocess.run([sys.executable, "-c", script], timeout=30, check=True, env={**os.environ, "TMPDIR": folder})
+            for _ in range(50):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(marker.exists())
 
 
 @unittest.skipUnless(PYQT5_AVAILABLE, "PyQt5 is not installed")
@@ -290,6 +342,150 @@ class TestPhase4SearchWindow(unittest.TestCase):
         self.assertEqual(self._result_paths(), [str(self.notes_path)])
         self.window._on_appearance_changed("light")
         self.assertIs(current_theme(), LIGHT)
+
+    def index_recording(self) -> Path:
+        """Adds a recording in which "forecast" is said at 00:42."""
+        from smartlex.core.media_extractors import register_asr_backend
+        from smartlex.core.processor import process_files_parallel
+
+        recording = self.root / "forecast_call.wav"
+        with wave.open(str(recording), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(b"\x00\x00" * 16000)
+        register_asr_backend(lambda path: "[00:05] hello everyone\n[00:42] the forecast looks strong")
+        self.addCleanup(register_asr_backend, None)
+        process_files_parallel([str(recording)], engine=self.engine)
+        return recording
+
+    def test_double_click_and_enter_play_a_recording_from_the_matched_words(self):
+        recording = self.index_recording()
+        self._search("forecast")
+        result_list = self.window.result_list
+        row = result_list.row_of(str(recording))
+        player = "/usr/bin/vlc"
+        with mock.patch("smartlex.gui.preview_panel.find_media_player", return_value=player), mock.patch(
+            "smartlex.gui.main_window.find_media_player", return_value=player
+        ), mock.patch("smartlex.gui.main_window.play_from_time") as play, mock.patch(
+            "smartlex.gui.main_window.open_file_with_default_app"
+        ) as open_mock:
+            # Enter at once, before the preview shows the newly selected recording.
+            result_list.setCurrentRow(row)
+            QTest.keyClick(result_list, Qt.Key_Return)
+            result_list.itemDoubleClicked.emit(result_list.item(row))
+        self.assertEqual(play.call_args_list, [mock.call(player, str(recording), 42)] * 2)
+        open_mock.assert_not_called()
+
+    def test_card_preview_and_enter_agree_on_the_moment_to_play(self):
+        song = self.root / "harbour_song.mp3"
+        song.write_bytes(b"\x00" * 64)
+        self.engine.add_or_update_document(
+            str(song),
+            "Title: Harbour Song\n[00:12] we sail at dawn\n[01:05] the harbour lights are calling\n[01:40] the harbour",
+        )
+        player = "/usr/bin/vlc"
+        with mock.patch("smartlex.gui.preview_panel.find_media_player", return_value=player), mock.patch(
+            "smartlex.gui.main_window.find_media_player", return_value=player
+        ), mock.patch("smartlex.gui.main_window.play_from_time") as play, mock.patch(
+            "smartlex.gui.main_window.open_file_with_default_app"
+        ) as open_mock:
+            for query in ("harbour lights", "harbour"):
+                self._search(query)
+                result_list = self.window.result_list
+                row = result_list.row_of(str(song))
+                result_list.setCurrentRow(row)
+                card = result_list.itemWidget(result_list.item(row))
+                times = [label.text() for label in card.findChildren(QLabel) if label.text() in ("01:05", "01:40")]
+                self.window._update_preview()
+                buttons = [button.text() for button in self.window.preview.findChildren(QPushButton)]
+                QTest.keyClick(result_list, Qt.Key_Return)
+                if query == "harbour lights":
+                    self.assertEqual(times, ["01:05"])
+                    self.assertIn("Play from 01:05", buttons)
+                    self.assertEqual(self.window.status_bar.label.text(), "Playing harbour_song.mp3 from 01:05")
+                else:
+                    # Found by its title, a song has no moment to play from and opens at its start.
+                    self.assertEqual(times, [])
+                    self.assertIn("Open", buttons)
+        self.assertEqual(play.call_args_list, [mock.call(player, str(song), 65)])
+        open_mock.assert_called_once_with(str(song))
+
+    def test_preview_says_how_to_play_from_the_words_without_a_player(self):
+        from smartlex.gui.preview_panel import PreviewPanel
+
+        with mock.patch("smartlex.gui.preview_panel.find_media_player", return_value=None):
+            panel = PreviewPanel()
+            self.addCleanup(sip.delete, panel)
+            panel.show_result(
+                {"path": "/talks/call.mp4", "matched_words": ["budget"]},
+                "[00:05] good morning\n[12:41] the budget was approved",
+            )
+            labels = [label.text() for label in panel.findChildren(QLabel)]
+            buttons = [button.text() for button in panel.findChildren(QPushButton)]
+        self.assertIn("To play from 12:41, install VLC or mpv.", labels)
+        self.assertIn("Open", buttons)
+        self.assertNotIn("12:41", buttons)
+
+    def test_recording_opens_in_its_own_app_without_a_player(self):
+        recording = self.index_recording()
+        self._search("forecast")
+        with mock.patch("smartlex.gui.preview_panel.find_media_player", return_value=None), mock.patch(
+            "smartlex.gui.main_window.open_file_with_default_app"
+        ) as open_mock:
+            self.window.result_list.setCurrentRow(self.window.result_list.row_of(str(recording)))
+            QTest.keyClick(self.window.result_list, Qt.Key_Return)
+        open_mock.assert_called_once_with(str(recording))
+
+    def test_window_opens_no_larger_than_the_screen(self):
+        from PyQt5.QtCore import QRect
+
+        for usable, expected in (((1366, 728), (1200, 655)), ((1920, 1040), (1200, 780))):
+            screen = mock.Mock()
+            screen.availableGeometry.return_value = QRect(0, 0, *usable)
+            self.window.resize(1200, 780)
+            with mock.patch.object(self.window, "screen", return_value=screen):
+                self.window.fit_to_screen()
+            self.assertEqual((self.window.width(), self.window.height()), expected)
+
+    def test_logo_and_settings_button_stay_put_when_results_appear(self):
+        header = self.window.header
+
+        def places():
+            self.app.processEvents()
+            return [header._brand.geometry(), header.settings_button.geometry()]
+
+        home = places()
+        self._search("forecast")
+        self.assertEqual(places(), home)
+        self._search("nothing matches this zzqx")
+        self.assertEqual(places(), home)
+        self.window.clear_search()
+        self.assertEqual(places(), home)
+
+    def close_menu_or_dialog_when_open(self):
+        def close():
+            popup = QApplication.activePopupWidget() or QApplication.activeModalWidget()
+            if popup is None:
+                QTimer.singleShot(20, close)
+            else:
+                popup.close()
+
+        QTimer.singleShot(20, close)
+
+    def test_closed_menus_and_dialogs_do_not_stay_in_memory(self):
+        from smartlex.gui import data_removal
+
+        self._search("forecast")
+        rect = self.window.result_list.visualItemRect(self.window.result_list.item(0))
+        for _ in range(3):
+            self.close_menu_or_dialog_when_open()
+            self.window._show_result_context_menu(rect.center())
+            self.close_menu_or_dialog_when_open()
+            self.assertIsNone(data_removal.ask_to_remove(self.window))
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertEqual(self.window.findChildren(QMenu), [])
+        self.assertEqual(self.window.findChildren(QMessageBox), [])
 
     def test_enter_opens_selected_result_exactly_once(self):
         self._search("forecast")

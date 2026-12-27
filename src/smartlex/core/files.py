@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from typing import Iterable, List
 
 # Windows and macOS flags for files that OneDrive, iCloud and similar keep online only
 _WINDOWS_ONLINE_ONLY = 0x1000 | 0x40000 | 0x400000
@@ -17,6 +18,29 @@ def write_text_atomically(path: Path, text: str) -> None:
     except OSError:
         temp_path.unlink(missing_ok=True)
         raise
+
+
+# Paths in a path list end with a NUL, the one character no file name can contain.
+_PATH_END = "\0"
+
+
+def write_path_list(list_file, paths: Iterable[str]) -> None:
+    """Writes paths to a file for process_all_batches(). Names with line breaks or edge spaces survive."""
+    with open(list_file, "w", encoding="utf-8", newline="") as f:
+        for path in paths:
+            f.write(path + _PATH_END)
+
+
+def read_path_lists(list_files: Iterable[str]) -> List[str]:
+    """Reads the paths that write_path_list() wrote, skipping lists that are gone."""
+    paths: List[str] = []
+    for list_file in list_files:
+        try:
+            with open(list_file, "r", encoding="utf-8", newline="") as f:
+                paths.extend(path for path in f.read().split(_PATH_END) if path)
+        except FileNotFoundError:
+            continue
+    return paths
 
 
 def is_missing(path: str) -> bool:

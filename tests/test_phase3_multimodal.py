@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import wave
 import zipfile
@@ -20,7 +21,7 @@ from smartlex.core.media_extractors import (
     register_asr_backend,
     register_ocr_backend,
 )
-from smartlex.core.native_engine import SmartLexEngine
+from smartlex.core.native_engine import SmartLexEngine, tokenize_keywords
 from smartlex.core.processor import process_files_parallel
 from smartlex.core.text_extraction import extract_text_pdf
 
@@ -461,3 +462,182 @@ class TestPdfExtraction(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+A_NAMESPACE = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+P_NAMESPACE = 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+R_NAMESPACE = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+W_NAMESPACE = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+
+def office_links(*links) -> str:
+    """The links file of a part of an Office file, from (id, kind, target) triples."""
+    items = "".join(
+        f'<Relationship Id="{link_id}" Target="{target}" '
+        f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}"/>'
+        for link_id, kind, target in links
+    )
+    return f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{items}</Relationships>'
+
+
+def slide_part(*paragraphs, root="sld") -> str:
+    """A slide or notes page; each paragraph is a list of runs, and "#" stands for the slide number."""
+    body = "".join(
+        "<a:p>"
+        + "".join(
+            '<a:fld id="{1}" type="slidenum"><a:t>1</a:t></a:fld>' if run == "#" else f"<a:r><a:t>{run}</a:t></a:r>"
+            for run in runs
+        )
+        + "</a:p>"
+        for runs in paragraphs
+    )
+    return f"<p:{root} {A_NAMESPACE} {P_NAMESPACE}><p:cSld><p:spTree><p:sp><p:txBody>{body}</p:txBody></p:sp></p:spTree></p:cSld></p:{root}>"
+
+
+def sheet_part(*texts) -> str:
+    rows = "".join(f'<row><c t="inlineStr"><is><t>{text}</t></is></c></row>' for text in texts)
+    return f"<worksheet><sheetData>{rows}</sheetData></worksheet>"
+
+
+class TestDocumentWords(unittest.TestCase):
+    """Words are read as the document shows them, at the slide, sheet or chapter they are on."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+
+    def archive(self, name: str, parts: dict) -> str:
+        path = self.root / name
+        with zipfile.ZipFile(path, "w") as archive:
+            for part, content in parts.items():
+                archive.writestr(part, content)
+        return str(path)
+
+    def text_of(self, path) -> str:
+        return text_extraction.extract_text_from_file(str(path))
+
+    def test_word_file_keeps_words_apart_at_tabs_and_reads_endnotes_but_not_templates(self):
+        body = (
+            f"<w:document {W_NAMESPACE}><w:body><w:p><w:pPr><w:tabs><w:tab w:val=\"left\"/></w:tabs></w:pPr>"
+            "<w:r><w:t>Name</w:t><w:tab/><w:t>Value</w:t></w:r><w:r><w:t xml:space=\"preserve\"> Smart</w:t></w:r><w:r><w:t>Lex e</w:t>"
+            "<w:noBreakHyphen/><w:t>mail</w:t></w:r></w:p></w:body></w:document>"
+        )
+        endnotes = f"<w:endnotes {W_NAMESPACE}><w:endnote><w:p><w:r><w:t>harbour survey</w:t></w:r></w:p></w:endnote></w:endnotes>"
+        template = f"<w:document {W_NAMESPACE}><w:body><w:p><w:r><w:t>Click to enter text</w:t></w:r></w:p></w:body></w:document>"
+        path = self.archive(
+            "form.docx",
+            {"word/document.xml": body, "word/endnotes.xml": endnotes, "word/glossary/document.xml": template},
+        )
+        self.assertEqual(
+            tokenize_keywords(self.text_of(path)), tokenize_keywords("Name Value SmartLex e-mail harbour survey")
+        )
+
+    def test_slide_words_split_by_a_change_of_style_stay_whole(self):
+        path = self.archive("deck.pptx", {"ppt/slides/slide1.xml": slide_part(["Smart", "Lex", " finds"], ["H", "2", "O"])})
+        self.assertEqual(self.text_of(path), "[Slide 1] SmartLex finds H2O")
+
+    def test_slides_and_their_notes_follow_the_links_of_the_presentation(self):
+        presentation = (
+            f"<p:presentation {P_NAMESPACE} {R_NAMESPACE}><p:sldIdLst>"
+            '<p:sldId id="256" r:id="rId3"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>'
+        )
+        path = self.archive(
+            "moved.pptx",
+            {
+                "ppt/presentation.xml": presentation,
+                "ppt/_rels/presentation.xml.rels": office_links(
+                    ("rId2", "slide", "slides/slide1.xml"), ("rId3", "slide", "/ppt/slides/slide2.xml")
+                ),
+                "ppt/slides/slide1.xml": slide_part(["shown second"]),
+                "ppt/slides/slide2.xml": slide_part(["shown first"]),
+                "ppt/slides/_rels/slide1.xml.rels": office_links(("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")),
+                "ppt/slides/_rels/slide2.xml.rels": office_links(("rId1", "notesSlide", "../notesSlides/notesSlide1.xml")),
+                "ppt/notesSlides/notesSlide1.xml": slide_part(["notes of the first"], ["#"], root="notes"),
+            },
+        )
+        self.assertEqual(self.text_of(path), "[Slide 1] shown first notes of the first\n[Slide 2] shown second")
+
+    def test_a_damaged_slide_keeps_the_other_slides(self):
+        path = self.archive(
+            "damaged.pptx", {"ppt/slides/slide1.xml": "<p:sld><a:p>", "ppt/slides/slide2.xml": slide_part(["still here"])}
+        )
+        self.assertEqual(self.text_of(path), "[Slide 2] still here")
+
+    def test_sheet_names_follow_the_links_of_the_workbook_and_a_damaged_sheet_keeps_the_others(self):
+        workbook = (
+            f'<workbook {R_NAMESPACE}><sheets><sheet name="Chart" r:id="rId1"/><sheet name="Data" r:id="rId2"/>'
+            '<sheet name="Notes" r:id="rId3"/><sheet name="More" r:id="rId4"/></sheets></workbook>'
+        )
+        path = self.archive(
+            "book.xlsx",
+            {
+                "xl/workbook.xml": workbook,
+                "xl/_rels/workbook.xml.rels": office_links(
+                    ("rId1", "chartsheet", "chartsheets/sheet1.xml"),
+                    ("rId2", "worksheet", "worksheets/sheet1.xml"),
+                    ("rId3", "worksheet", "/xl/worksheets/sheet2.xml"),
+                    ("rId4", "worksheet", "worksheets/sheet3.xml"),
+                ),
+                "xl/chartsheets/sheet1.xml": "<chartsheet/>",
+                "xl/worksheets/sheet1.xml": sheet_part("revenue"),
+                "xl/worksheets/sheet2.xml": sheet_part("kept", "cut off")[:-30],
+                "xl/worksheets/sheet3.xml": sheet_part("later"),
+            },
+        )
+        self.assertEqual(self.text_of(path), "[Sheet: Data] revenue\n\n[Sheet: Notes] kept\n\n[Sheet: More] later")
+
+    def test_open_document_words_stay_whole_and_program_details_are_left_out(self):
+        meta = (
+            '<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+            'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            "<office:meta><meta:generator>LibreOffice/24.2$Linux_X86_64 LibreOffice_project/420$Build-2</meta:generator>"
+            "<dc:title>Harbour plan</dc:title><dc:date>2024-05-01T10:00:00</dc:date><dc:language>en-US</dc:language>"
+            "<meta:keyword>ferry</meta:keyword></office:meta></office:document-meta>"
+        )
+        content = (
+            '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+            'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text>'
+            "<text:p>Smart<text:span>Lex</text:span> is H<text:span>2</text:span>O<text:tab/>tabbed"
+            "<text:line-break/>broken<text:s/>spaced</text:p><text:p>next</text:p></office:text></office:body>"
+            "</office:document-content>"
+        )
+        path = self.archive("plan.odt", {"meta.xml": meta, "content.xml": content})
+        self.assertEqual(self.text_of(path), "Harbour plan ferry SmartLex is H2O tabbed broken spaced next")
+
+    def test_web_page_words_split_by_a_change_of_style_stay_whole(self):
+        page = self.root / "page.htm"
+        page.write_text(
+            '<h1>Title</h1><p><SPAN class="drop">O</SPAN>nce H<sub>2</sub>O on the 1<sup>st</sup><br>next</p>'
+            '<p>a cited word<a href="#n1"><sup>1</sup></a></p><nav><a href="/">Home</a><a href="/a">About</a></nav>',
+            encoding="utf-8",
+        )
+        self.assertEqual(self.text_of(page), "Title Once H2O on the 1st next a cited word 1 Home About")
+
+    def test_unclosed_style_tags_are_read_quickly(self):
+        page = self.root / "page.html"
+        page.write_text("<span " * 100_000 + "<b" * 100_000 + "<p>apple</p>", encoding="utf-8")
+        started = time.perf_counter()
+        self.assertTrue(self.text_of(page).endswith("apple"))
+        self.assertLess(time.perf_counter() - started, 5)
+
+    def test_book_chapters_are_found_by_links_with_spaces_and_read_in_order(self):
+        package = (
+            '<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:title>Sea Stories</dc:title></metadata><manifest><item id="a" href="Text/part%20one.xhtml"/>'
+            '<item id="b" href="../Shared/part two.xhtml"/></manifest>'
+            '<spine><itemref idref="a"/><itemref idref="b"/></spine></package>'
+        )
+        path = self.archive(
+            "book.epub",
+            {
+                "OPS/Shared/part two.xhtml": "<p>the end</p>",
+                "OPS/content/package.opf": package,
+                "OPS/content/Text/part one.xhtml": "<p><b>O</b>nce upon a time</p>",
+            },
+        )
+        self.assertEqual(self.text_of(path), "Sea Stories\n\n[Chapter 1] Once upon a time\n\n[Chapter 2] the end")
+
+    def test_book_with_a_damaged_package_file_is_still_read(self):
+        path = self.archive("damaged.epub", {"content.opf": "<package><manifest", "chapter.xhtml": "<p>kept words</p>"})
+        self.assertEqual(self.text_of(path), "[Chapter 1] kept words")

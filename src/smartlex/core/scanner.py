@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from typing import List
 
+from smartlex.core.files import write_path_list
 from smartlex.core.logger import setup_logger
 from smartlex.core.native_engine import scan_directories
 
@@ -124,9 +125,7 @@ def scan_all_drives(extensions, num_processes, output_folder, progress_callback=
             break
 
         batch_file = out_dir / f"pdf_part_{i+1}.txt"
-        with open(batch_file, "w", encoding="utf-8") as f:
-            for filepath in batch_slice:
-                f.write(f"{filepath}\n")
+        write_path_list(batch_file, batch_slice)
 
         batch_files.append(str(batch_file))
 

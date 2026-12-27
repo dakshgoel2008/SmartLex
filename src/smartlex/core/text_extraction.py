@@ -173,36 +173,27 @@ def extract_text_pdf(file_path: str) -> str:
     return _ocr_scanned_pdf_pages(file_path)
 
 
+# The parts of a Word file that hold its text. Templates in word/glossary/ are not part of it.
+_WORD_TEXT_PART = re.compile(r"word/[^/]*(?:document|header|footer|footnotes|endnotes)[^/]*\.xml")
+# Word elements that stand for a character between the pieces of text of a paragraph.
+_WORD_CHARACTERS = {"p": "\n", "tr": "\n", "br": "\n", "cr": "\n", "tab": "\t", "ptab": "\t", "noBreakHyphen": "-"}
+
+
 def extract_text_docx(file_path: str) -> str:
-    """
-    Extracts the text of a Word (.docx) file, including paragraphs,
-    tables, headers, and footers, by reading the OpenXML ZIP archive directly.
-    """
+    """Extracts the text of a Word (.docx) file: paragraphs, tables, headers, footers and notes."""
     chunks = []
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            xml_targets = [
-                name
-                for name in zf.namelist()
-                if name.startswith("word/")
-                and name.endswith(".xml")
-                and (
-                    "document" in name
-                    or "header" in name
-                    or "footer" in name
-                    or "footnotes" in name
-                )
-            ]
-            for target in xml_targets:
-                paragraphs = []
+            for target in [name for name in zf.namelist() if _WORD_TEXT_PART.fullmatch(name)]:
+                pieces = []
                 for event, tag, elem in iter_xml(zf, target, ("start", "end")):
-                    if event == "start" and tag in ("p", "tr", "br"):
-                        paragraphs.append("\n")
-                    elif event == "end" and tag == "t" and elem.text:
-                        paragraphs.append(elem.text)
-                    elif event == "end" and tag == "p":
+                    if event == "start":
+                        pieces.append(_WORD_CHARACTERS.get(tag, ""))
+                    elif tag == "t" and elem.text:
+                        pieces.append(elem.text)
+                    elif tag == "p":
                         elem.clear()
-                chunks.append("".join(paragraphs))
+                chunks.append("".join(pieces))
     except Exception as e:
         logger.error(f"Error reading DOCX {file_path}: {e}")
     return "\n".join(chunks)
@@ -306,6 +297,37 @@ LINE_TIMESTAMP_PATTERN = re.compile(r"^\[(?:\d{1,2}:)?\d{1,2}:\d{2}\]", re.MULTI
 def has_line_timestamps(file_path: str) -> bool:
     """True if this kind of file is read as "[MM:SS] text" lines."""
     return is_media_file(file_path) or Path(file_path).suffix.lower() in SUBTITLE_EXTENSIONS
+
+
+# Notes the readers add about a file, such as "[Image PNG 1280x720]" or "[Audio WAV 16000Hz 1ch [01:30]]".
+FILE_NOTE_PATTERN = re.compile(r"\[(?:OCR|(?:Audio|Video|Image) [^\[\]]*(?:\[[\d:]+\])?)\]")
+
+# What the readers write into a file's text besides its own words. In the index it would make every
+# PDF match "page" and its page numbers, every song "title" and every picture "image", and phrases
+# running across two pages could not be found. Snippets still show it.
+FILES_IN_PARTS = {".pdf", ".pptx", ".xlsx", ".epub", ".tif", ".tiff"}
+_PART_START = re.compile(r"^\[(?:Page \d+|Slide \d+|Chapter \d+|Sheet: ([^\]\n]*))\]", re.MULTILINE)
+_TAG_LABEL = re.compile(
+    r"^(?:Title|Artist|AlbumArtist|Album|Year|Date|Genre|Subtitle|Info|Comment|Description|Subject|Lyrics): ",
+    re.MULTILINE,
+)
+_NOTE_KIND = re.compile(r"\[OCR\]|\[(?:Audio|Video|Image) ")  # the format and size in a note stay findable
+
+
+def text_to_index(file_path: str, text: str) -> str:
+    """The text of a file as it is indexed: without the labels and markers its reader added.
+    The name of a sheet stays, as in "[Sheet: Budget]".
+    """
+    suffix = Path(file_path).suffix.lower()
+    if suffix in FILES_IN_PARTS:
+        text = _PART_START.sub(lambda part: part.group(1) or "", text)
+    if is_media_file(file_path):
+        text = _TAG_LABEL.sub("", text)
+    if is_media_file(file_path) or suffix in IMAGE_EXTENSIONS:
+        text = _NOTE_KIND.sub(" ", text)
+    if has_line_timestamps(file_path):
+        text = LINE_TIMESTAMP_PATTERN.sub("", text)
+    return text
 
 
 def extract_text_from_file(

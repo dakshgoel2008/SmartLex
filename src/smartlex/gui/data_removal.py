@@ -2,8 +2,10 @@
 
 import logging
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -43,7 +45,8 @@ def ask_to_remove(parent) -> Optional[bool]:
 
 
 def start_removal(with_models: bool) -> None:
-    """Starts a second process for the removal, because Windows cannot delete files that are open here."""
+    """Starts a second process that removes the data once this window has closed, because Windows
+    cannot delete files that are open here and a step still finishing could write them again."""
     program = Path(sys.executable)
     windowless = program.with_name("pythonw.exe")  # python.exe would open a console window
     command = [str(windowless if windowless.exists() else program), "-m", "smartlex.main", REMOVE_DATA]
@@ -51,14 +54,21 @@ def start_removal(with_models: bool) -> None:
         command.append(KEEP_MODELS)
     package_dir = str(Path(smartlex.__file__).resolve().parents[1])
     search_path = os.pathsep.join(filter(None, [package_dir, os.environ.get("PYTHONPATH")]))
-    subprocess.Popen(
-        command,
-        env={**os.environ, "PYTHONPATH": search_path},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    _start_outliving_this_window(command, {**os.environ, "PYTHONPATH": search_path})
+
+
+def _start_outliving_this_window(command, env) -> None:
+    """Starts a normal child that finishes its work after SmartLex closes. A terminal that SmartLex
+    was started in ends with it and would end the child too, so the child ignores that signal.
+    What it prints goes to a log in the temporary folder, as the data folder is deleted."""
+    hangup = getattr(signal, "SIGHUP", None)  # not on Windows
+    previous = signal.signal(hangup, signal.SIG_IGN) if hangup is not None else None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="smartlex-removal-", suffix=".log", delete=False) as log:
+            subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        if previous is not None:
+            signal.signal(hangup, previous)
 
 
 def remove_data(with_models: bool) -> None:

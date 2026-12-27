@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from smartlex.core.config import get_app_data_dir, load_config
+from smartlex.core.files import write_path_list
 from smartlex.core.native_engine import SmartLexEngine, scan_directories
 from smartlex.core.processor import process_all_batches
 from smartlex.core.search_engine import search_with_snippets
@@ -29,14 +30,10 @@ def index_directory(target_dir: str, engine: SmartLexEngine, extensions: list) -
     scanned = scan_directories([target_dir], extensions, 8)
     paths = [rec[0] for rec in scanned]
 
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix="_cli_batch.txt", encoding="utf-8", delete=False
-    ) as tmp:
+    with tempfile.NamedTemporaryFile(suffix="_cli_batch.txt", delete=False) as tmp:
         batch_file = Path(tmp.name)
-        for p in paths:
-            tmp.write(f"{p}\n")
-
     try:
+        write_path_list(batch_file, paths)
         process_all_batches([str(batch_file)], engine=engine)
         engine.save()
     finally:
@@ -76,7 +73,7 @@ def interactive_loop(target_dir: str) -> None:
     engine = open_folder_index(target_dir)
 
     print("=" * 76)
-    print("  SmartLex C++20 Search Engine — Interactive Terminal Mode")
+    print("  SmartLex: search inside your files from the terminal")
     print("=" * 76)
     print(f"  Target Directory : {os.path.abspath(target_dir)}")
     print(f"  Supported Formats: {', '.join(extensions)}")
@@ -144,7 +141,7 @@ def interactive_loop(target_dir: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SmartLex C++20 Search Engine CLI")
+    parser = argparse.ArgumentParser(description="Search inside the files of a folder from the terminal.")
     parser.add_argument(
         "--dir",
         "-d",

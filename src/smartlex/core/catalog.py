@@ -11,6 +11,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from smartlex.core.files import is_online_only
 from smartlex.core.logger import setup_logger
+from smartlex.core.media_extractors import same_engine
 from smartlex.core.snippets import SNIPPET_LENGTH, make_snippet
 from smartlex.core.text_extraction import has_line_timestamps
 
@@ -23,8 +24,8 @@ HASH_SAMPLES = 8
 HASH_SAMPLE_BYTES = 1024 * 1024
 
 # Raise this when files that did not change must be read, indexed or transcribed again after an
-# update. 1 is SmartLex 2.2, 5 is 2.3.
-READER_VERSION = 5
+# update. 1 is SmartLex 2.2, 6 is 2.3.
+READER_VERSION = 6
 
 
 def is_damage(error: Exception) -> bool:
@@ -480,11 +481,13 @@ class CatalogDB:
         An empty string means it was transcribed and holds no speech.
         """
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT compressed_text FROM transcripts WHERE content_hash = ? AND asr_engine = ?",
-                (content_hash, asr_engine),
-            ).fetchone()
-        return self._decompress(row[0]) if row else None
+            rows = conn.execute(
+                "SELECT asr_engine, compressed_text FROM transcripts WHERE content_hash = ?", (content_hash,)
+            ).fetchall()
+        for stored_engine, blob in rows:
+            if same_engine(stored_engine, asr_engine):
+                return self._decompress(blob)
+        return None
 
     def save_transcript(self, content_hash: str, asr_engine: str, text: str) -> None:
         with self._connect() as conn:

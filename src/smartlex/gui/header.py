@@ -7,6 +7,9 @@ from smartlex.gui.icons import logo_pixmap
 from smartlex.gui.search_widgets import FilterPillBar, SearchBox
 from smartlex.gui.widgets import IconButton, make_label, set_style_flag
 
+COMPACT_SEARCH_HEIGHT = 48
+HOME_SEARCH_HEIGHT = 60
+
 
 class Header(QFrame):
     """Large and centred on the home page, one compact row above search results."""
@@ -26,7 +29,7 @@ class Header(QFrame):
 
         self._title = make_label("Search inside your files", "HomeTitle")
         self._title.setAlignment(Qt.AlignCenter)
-        self._title.setContentsMargins(0, 40, 0, 12)
+        self._title.setContentsMargins(0, 34, 0, 12)
         self.search_box = SearchBox()
         self.filter_bar = FilterPillBar()
         self.settings_button = IconButton("settings", style="Square")
@@ -36,6 +39,8 @@ class Header(QFrame):
         self._grid = QGridLayout(self)
         self._grid.setHorizontalSpacing(20)
         self._grid.setColumnStretch(1, 1)
+        # The top row is as tall on both pages, so the logo and settings button never move.
+        self._grid.setRowMinimumHeight(0, COMPACT_SEARCH_HEIGHT)
         self._compact = None
         self.set_compact(False)
 
@@ -63,7 +68,7 @@ class Header(QFrame):
             self._grid.setVerticalSpacing(14)
 
         self._title.setVisible(not compact)
-        self.search_box.setFixedHeight(48 if compact else 60)
+        self.search_box.setFixedHeight(COMPACT_SEARCH_HEIGHT if compact else HOME_SEARCH_HEIGHT)
         set_style_flag(self, "compact", compact)
         for child in (self.search_box, self.search_box.input):
             child.style().unpolish(child)

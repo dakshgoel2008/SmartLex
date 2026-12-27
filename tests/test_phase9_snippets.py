@@ -89,6 +89,18 @@ class TestSnippets(unittest.TestCase):
         self.assertTrue(snippet.startswith("[00:05] ..."), snippet)
         self.assertEqual(find_playback_start(snippet, ["budget"]), 5)
 
+    def test_snippet_never_starts_inside_a_note_about_the_file(self):
+        recording = (
+            "[Audio WAV 16000Hz 1ch [01:30]]\n[00:05] hello everyone and welcome to the call\n"
+            "[00:31] the quarterly budget was approved yesterday\n[01:02] thanks, see you next week"
+        )
+        snippet = make_snippet(recording, ["budget"], has_timestamps=True)
+        self.assertTrue(snippet.startswith("[00:31] the quarterly budget"), snippet)
+        for cut in range(1, 25):
+            picture = "[Image PNG 900x300] " + "word " * cut + "budget"
+            snippet = make_snippet(picture, ["budget"], length=4 * cut + 12)
+            self.assertNotIn("300]", snippet.replace("[Image PNG 900x300]", ""), snippet)
+
     def test_spaces_ellipses_and_length(self):
         snippet = make_snippet("  \n\n budget\tat   the\nstart " + FILLER, ["budget"])
         self.assertTrue(snippet.startswith("budget at the start lorem"), snippet)
@@ -121,6 +133,51 @@ class TestSnippetsFromTheCatalog(unittest.TestCase):
             talk = results["talk.mp3"]
             self.assertEqual(find_playback_start(talk["snippet"], talk["matched_words"]), 60)
             self.assertTrue(results["rows.py"]["snippet"].startswith("..."), results["rows.py"]["snippet"])
+
+
+class TestWordsAddedByReaders(unittest.TestCase):
+    """Labels and markers that readers add to a file's text are shown, but never found by a search."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.folder = temp_dir.name
+        self.engine = SmartLexEngine(os.path.join(self.folder, "index.slex"), os.path.join(self.folder, "catalog.db"))
+        texts = {
+            "report.pdf": "[Page 1] the quarterly\n[Page 2] budget was approved",
+            "book.xlsx": "[Sheet: Q4 Plans] revenue | 12",
+            "photo.png": "[Image PNG 1280x720]\nCanon",
+            "song.mp3": "Title: Harbour Song\nAlbum: Tides\nLyrics: we sail at dawn\n[00:12] the title was sung",
+            "talk.wav": "[Audio WAV 16000Hz 1ch [00:01]]\n[00:00] budget talk",
+            "notes.txt": "[Page 4] of the album notes",
+        }
+        for name, text in texts.items():
+            self.engine.add_or_update_document(self.path(name), text, mtime_ns=1, file_size=1)
+
+    def path(self, name: str) -> str:
+        return os.path.join(self.folder, name)
+
+    def found(self, query: str) -> list:
+        return sorted(Path(path).name for path in self.engine.search_paths(query))
+
+    def test_labels_and_markers_are_not_found(self):
+        for query in ("2", "sheet", "image", "audio", "lyrics"):
+            self.assertEqual(self.found(query), [], query)
+        # A text file's own words are never left out, even if they look like a marker.
+        self.assertEqual(self.found("page"), ["notes.txt"])
+        self.assertEqual(self.found("album"), ["notes.txt"])
+        self.assertEqual(self.found("title"), ["song.mp3"])
+
+    def test_words_of_the_file_are_found(self):
+        self.assertEqual(self.found('"quarterly budget"'), ["report.pdf"])
+        self.assertEqual(self.found("plans"), ["book.xlsx"])
+        self.assertEqual(self.found("1280x720"), ["photo.png"])
+        self.assertEqual(self.found("dawn tides harbour"), ["song.mp3"])
+        self.assertEqual(self.found("wav"), ["talk.wav"])
+
+    def test_snippets_still_show_where_the_words_are(self):
+        result = self.engine.search_detailed('"quarterly budget"')[0]
+        self.assertTrue(result["snippet"].startswith("[Page 1]"), result["snippet"])
 
 
 if __name__ == "__main__":

@@ -59,6 +59,10 @@ public:
                                                           size_t size,
                                                           size_t& offset) {
         uint32_t count = decode_uint32(data, size, offset);
+        // Each value takes at least one byte; a larger count means the data is damaged.
+        if (count > size - offset) {
+            throw std::runtime_error("Corrupted VarInt stream: more values than bytes");
+        }
         std::vector<uint32_t> values;
         values.reserve(count);
 

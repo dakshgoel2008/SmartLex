@@ -36,6 +36,7 @@ def open_window() -> MyWidget:
     engine = load_index(legacy_file if use_legacy else index_file, cfg["CATALOG_FILE"])
     words = load_autocomplete_words(cfg["AUTOCOMPLETE_FILE"])
     window = MyWidget(words, engine, start_sync_immediately=True)
+    window.fit_to_screen()
     window.show()
     return window
 

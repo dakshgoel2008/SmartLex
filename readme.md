@@ -47,10 +47,10 @@ Press `Enter` to open a result, `Ctrl+Enter` to show it in its folder and `Esc` 
 | Documents | `pdf` `docx` `odt` `epub` `txt` `md` |
 | Sheets and slides | `xlsx` `ods` `csv` `pptx` `odp` |
 | Images | `png` `jpg` `jpeg` `webp` `bmp` `tiff` `tif` `gif` |
-| Audio | `mp3` `wav` `flac` `m4a` `ogg` `aac` |
-| Video | `mp4` `mkv` `mov` `webm` `avi` |
+| Audio | `mp3` `wav` `flac` `m4a` `ogg` `aac` `opus` |
+| Video | `mp4` `mkv` `mov` `webm` `avi` `m4v` |
 | Subtitles | `srt` `vtt` `lrc` |
-| Code and data | `py` `js` `ts` `c` `cpp` `h` `hpp` `html` `xml` `json` `yaml` `yml` |
+| Code and data | `py` `js` `ts` `c` `cpp` `h` `hpp` `html` `htm` `xml` `json` `yaml` `yml` |
 
 ## Update or remove
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Sequence, Tuple
 
-from smartlex.core.snippets import find_matches
+from smartlex.core.snippets import FILE_NOTE_PATTERN, best_matches, find_matches
 
 
 CATEGORY_EXTENSIONS = {
@@ -191,10 +191,13 @@ _SNIPPET_TIMESTAMP_PATTERN = re.compile(r"\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\](?
 
 
 def find_playback_start(snippet: str, matched_words: Sequence[str]) -> Optional[int]:
-    """Returns the second of the last timestamp before the first matched word in a snippet."""
+    """Returns the second of the line where the snippet's searched words were said, the place a
+    recording plays from, or None if they are not in a spoken line."""
     spoken = _SNIPPET_TIMESTAMP_PATTERN.sub(lambda stamp: " " * len(stamp.group()), snippet)
-    matches = find_matches(spoken, matched_words, max_per_word=1)
-    first_match = matches[0].start if matches else len(snippet)
+    group = best_matches(spoken, matched_words)
+    if not group:
+        return None
+    first_match = group[0].start
 
     start = None
     for timestamp in _SNIPPET_TIMESTAMP_PATTERN.finditer(snippet):
@@ -215,7 +218,7 @@ def format_clock(seconds: int) -> str:
 # Where a snippet comes from, e.g. "[Page 3]"; shown as a label instead of inside the text
 _PLACE_PATTERN = re.compile(r"^\W*\[(Page \d+|Slide \d+|Chapter \d+|Sheet: [^\]]+)\]\s*")
 # Technical notes the extractors add to the text, e.g. "[Audio WAV 11025Hz 1ch [00:24]]"
-_FILE_NOTE_PATTERN = re.compile(r"\[(?:OCR|(?:Audio|Video|Image) [^\[\]]*(?:\[[\d:]+\])?)\]\s*")
+_FILE_NOTE_PATTERN = re.compile(FILE_NOTE_PATTERN.pattern + r"\s*")
 
 
 def has_places(category_key: str) -> bool:

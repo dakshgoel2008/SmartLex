@@ -1,10 +1,16 @@
 import os
 import re
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from smartlex.core.native_engine import NativeIndex
+from smartlex.gui import file_actions
+from smartlex.core.snippets import make_snippet
 from smartlex.gui.file_actions import build_open_command, build_reveal_command
 from smartlex.gui.preview_text import document_passages, transcript_passages
 from smartlex.gui.result_formatting import (
@@ -14,6 +20,7 @@ from smartlex.gui.result_formatting import (
     clean_snippet,
     describe_file,
     describe_progress,
+    find_playback_start,
     format_file_size,
     get_file_category,
     highlight_snippet_html,
@@ -189,6 +196,105 @@ class TestPhase4GuiHelpers(unittest.TestCase):
         text = f"[Page 1] the start of the artistry {filler}[Page 2] modern art"
         passages = document_passages(text, ["art"])
         self.assertEqual([p.place for p in passages], ["Page 2"])
+
+    def test_started_programs_are_normal_children_with_their_output_in_a_log(self):
+        actions = [
+            lambda: file_actions.play_from_time("/usr/bin/vlc", "/music/song.mp3", 31),
+            lambda: file_actions.reveal_in_file_manager("/music/song.mp3"),
+        ]
+        if sys.platform != "win32":
+            actions.append(lambda: file_actions.open_file_with_default_app("/music/song.mp3"))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(file_actions, "get_log_dir", return_value=Path(folder)):
+            for action in actions:
+                with mock.patch.object(file_actions.subprocess, "Popen") as popen:
+                    action()
+                options = popen.call_args.kwargs
+                self.assertNotIn("start_new_session", options)
+                self.assertEqual(options["stdin"], subprocess.DEVNULL)
+                self.assertEqual(options["stderr"], subprocess.STDOUT)
+                self.assertEqual(Path(options["stdout"].name), Path(folder) / file_actions.PROGRAMS_LOG)
+                self.assertTrue(options["stdout"].closed)
+
+    @unittest.skipIf(sys.platform == "win32", "uses a shell script as the player")
+    def test_a_recording_played_replaces_the_one_playing(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            file_actions, "get_log_dir", return_value=Path(folder)
+        ), mock.patch.object(file_actions, "_player", None):
+            player = Path(folder) / "vlc"
+            player.write_text("#!/bin/sh\nexec sleep 30\n")
+            player.chmod(0o755)
+            file_actions.play_from_time(str(player), "/music/song.mp3", 31)
+            first = file_actions._player
+            file_actions.play_from_time(str(player), "/music/song.mp3", 95)
+            second = file_actions._player
+            try:
+                self.assertIsNotNone(first.wait(5))
+                self.assertIsNone(second.poll())
+            finally:
+                second.kill()
+                second.wait()
+
+    def test_players_are_found_where_they_are_installed_outside_the_path(self):
+        with mock.patch.dict(os.environ, {"ProgramFiles": "C:\\Program Files", "ProgramFiles(x86)": "C:\\Program Files (x86)"}):
+            self.assertIn("C:\\Program Files\\VideoLAN\\VLC\\vlc.exe", file_actions._installed_players("win32"))
+        self.assertIn("/Applications/VLC.app/Contents/MacOS/VLC", file_actions._installed_players("darwin"))
+        self.assertIn("/var/lib/flatpak/exports/bin/org.videolan.VLC", file_actions._installed_players("linux"))
+
+        installed = "/opt/players/vlc"
+        with mock.patch.object(file_actions.shutil, "which", return_value=None), mock.patch.object(
+            file_actions, "_installed_players", return_value=["/missing/mpv", installed]
+        ), mock.patch.object(file_actions.os.path, "isfile", side_effect=lambda path: path == installed):
+            self.assertEqual(file_actions.find_media_player(), installed)
+            file_actions._installed_players.return_value = ["/missing/mpv"]
+            self.assertIsNone(file_actions.find_media_player())
+
+    def test_words_said_across_two_lines_play_from_the_first_line_everywhere(self):
+        text = "Title: Budget Talk\n[00:10] we discussed the quarterly\n[00:14] budget then\n[00:20] budget again"
+        words = ["quarterly", "budget"]
+        self.assertEqual(find_playback_start(make_snippet(text, words, has_timestamps=True), words), 10)
+        self.assertEqual([passage.start_seconds for passage in transcript_passages(text, words) if passage.is_start], [10])
+
+    def test_words_found_only_in_the_tags_have_no_moment_to_play_from(self):
+        text = "Title: Harbour Song\n[00:12] we sail at dawn\n[01:05] the harbour lights"
+        self.assertIsNone(find_playback_start(make_snippet(text, ["harbour"], has_timestamps=True), ["harbour"]))
+        passages = transcript_passages(text, ["harbour"])
+        self.assertEqual([passage.start_seconds for passage in passages if passage.is_start], [])
+        self.assertEqual([passage.start_seconds for passage in passages if passage.is_match], [65])
+
+    def test_programs_log_starts_again_when_full_and_programs_start_without_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / file_actions.PROGRAMS_LOG
+            log.write_bytes(b"x" * (file_actions.MAX_PROGRAMS_LOG_BYTES + 1))
+            with mock.patch.object(file_actions, "get_log_dir", return_value=Path(folder)):
+                file_actions._open_programs_log().close()
+            self.assertEqual(log.stat().st_size, 0)
+        with mock.patch.object(file_actions, "get_log_dir", side_effect=PermissionError("read-only")), mock.patch.object(
+            file_actions.subprocess, "Popen"
+        ) as popen:
+            file_actions.play_from_time("/usr/bin/vlc", "/music/song.mp3", 31)
+        self.assertIsNone(popen.call_args.kwargs["stdout"])
+
+    @unittest.skipIf(sys.platform == "win32", "needs a shell script as the player")
+    def test_a_player_left_open_does_not_keep_the_terminal_busy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            player = Path(folder) / "player"
+            player.write_text("#!/bin/sh\necho player output\nsleep 5\n", encoding="utf-8")
+            player.chmod(0o755)
+            smartlex = f"from smartlex.gui.file_actions import play_from_time; play_from_time({str(player)!r}, 'a.mp3', 3)"
+            started = time.monotonic()
+            # Like a terminal: its output ends only when no program writes to it any more.
+            output = subprocess.run(
+                [sys.executable, "-c", smartlex], capture_output=True, text=True, timeout=30,
+                cwd=folder, env={**os.environ, "HOME": folder},
+            )
+            self.assertLess(time.monotonic() - started, 4)
+            self.assertNotIn("player output", output.stdout + output.stderr)
+            log = Path(folder) / ".smartlex" / "logs" / file_actions.PROGRAMS_LOG
+            for _ in range(50):
+                if log.exists() and "player output" in log.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.1)
+            self.assertIn("player output", log.read_text(encoding="utf-8"))
 
     def test_open_and_reveal_commands_per_platform(self):
         path = "/home/user/My Docs/report.pdf"

@@ -8,7 +8,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from smartlex.core.catalog import CatalogDB
 from smartlex.core.config import load_config
-from smartlex.core.files import is_online_only
+from smartlex.core.files import is_online_only, read_path_lists
 from smartlex.core.keyword_extraction import extract_keywords
 from smartlex.core.logger import setup_logger
 from smartlex.core.media_extractors import (
@@ -23,15 +23,19 @@ from smartlex.core.media_extractors import (
     retry_failed_asr_model,
     run_audio_asr,
     run_image_ocr,
+    same_engine,
 )
 from smartlex.core.native_engine import SmartLexEngine, tokenize_keywords
 from smartlex.core.recording import get_duration
 from smartlex.core.text_extraction import (
+    FILES_IN_PARTS,
     LINE_TIMESTAMP_PATTERN,
     PLAIN_TEXT_EXTENSIONS,
     extract_text_from_file,
+    has_line_timestamps,
     is_image_file,
     is_media_file,
+    text_to_index,
 )
 
 logger = setup_logger(__name__)
@@ -60,6 +64,10 @@ _SPLIT_BEFORE_2_3 = (
 # Before 2.3, only what speech detection found was transcribed, which is little of most songs.
 # Talks have over 100 words a minute, so a transcript with fewer may have missed singing.
 _FEW_WORDS_PER_MINUTE = 60
+
+# Before 2.3, words in these files were split at a change of style and joined at tabs, and the names
+# of slides and sheets could be wrong.
+_READ_AGAIN_AFTER_2_3 = {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".epub", ".html", ".htm"}
 
 # Tag lines written before 2.3. A stored one that the tag reader does not write now was misread.
 _TAG_LINE_BEFORE_2_3 = re.compile(
@@ -155,10 +163,7 @@ def process_batch(batch_file: str) -> dict:
         logger.error(f"Batch file not found: {batch_file}")
         return result
 
-    with open(batch_file, "r", encoding="utf-8") as f:
-        paths = [line.strip() for line in f if line.strip()]
-
-    for path in paths:
+    for path in read_path_lists([batch_file]):
         if os.path.exists(path):
             kws = extract_keywords_from_file(path)
             if kws:
@@ -173,15 +178,6 @@ def refine_keywords(data: dict, top_n: int) -> dict:
         top_values = [w for w, _ in c.most_common(top_n)]
         data[k] = list(set(top_values))
     return data
-
-
-def _read_paths_from_batch_files(batch_files: List[str]) -> List[str]:
-    paths: List[str] = []
-    for batch_file in batch_files:
-        if os.path.exists(batch_file):
-            with open(batch_file, "r", encoding="utf-8") as f:
-                paths.extend(line.strip() for line in f if line.strip())
-    return paths
 
 
 def _remove_deleted_files(engine: SmartLexEngine, paths: List[str]) -> None:
@@ -237,7 +233,7 @@ def run_ocr_pass(
     pending = [
         path
         for path in paths
-        if is_image_file(path) and path in stored_engines and stored_engines[path] != ocr_engine
+        if is_image_file(path) and path in stored_engines and not same_engine(stored_engines[path], ocr_engine)
     ]
     if not pending:
         return 0
@@ -347,7 +343,7 @@ def run_asr_pass(
     pending = [
         path
         for path in paths
-        if is_media_file(path) and path in stored_engines and stored_engines[path] != asr_engine
+        if is_media_file(path) and path in stored_engines and not same_engine(stored_engines[path], asr_engine)
     ]
     if not pending:
         return 0
@@ -435,6 +431,8 @@ def _was_misread_by_old_version(path: str, version: int, read_text: Callable[[],
     # Before 2.2, letters of Windows text files were lost and locked files were skipped forever.
     if version < 1 and (suffix in PLAIN_TEXT_EXTENSIONS or not read_text()):
         return True
+    if version < 6 and suffix in _READ_AGAIN_AFTER_2_3:
+        return True
     # Before 2.3, PDF text kept joined letters.
     return version < 2 and suffix == ".pdf" and _JOINED_LETTERS.search(read_text()) is not None
 
@@ -466,11 +464,24 @@ def _was_transcribed_badly_by_old_version(path: str, version: int, transcript: s
     return minutes > 0 and words < _FEW_WORDS_PER_MINUTE * minutes
 
 
+def _indexed_labels_before_2_3(path: str, read_text: Callable[[], str]) -> bool:
+    """True if SmartLex before 2.3 indexed labels or markers its reader added to this file's text,
+    such as "page" from "[Page 3]" or "title" from "Title: Harbour Song".
+    """
+    if not (is_media_file(path) or is_image_file(path) or Path(path).suffix.lower() in FILES_IN_PARTS):
+        return False
+    text = read_text()
+    indexed_before = LINE_TIMESTAMP_PATTERN.sub("", text) if has_line_timestamps(path) else text
+    return text_to_index(path, text) != indexed_before
+
+
 def _was_split_differently_by_old_version(path: str, version: int, read_text: Callable[[], str]) -> bool:
     """True if the reader `version` split the name or text of this file into other words than now."""
-    return version < 3 and (
+    if version < 3 and (
         _has_characters_split_off_since_2_3(Path(path).name) or _has_characters_split_off_since_2_3(read_text())
-    )
+    ):
+        return True
+    return version < 6 and _indexed_labels_before_2_3(path, read_text)
 
 
 def process_all_batches(
@@ -495,7 +506,7 @@ def process_all_batches(
     def cancelled() -> bool:
         return should_cancel is not None and should_cancel()
 
-    all_paths = _read_paths_from_batch_files(batch_files)
+    all_paths = read_path_lists(batch_files)
 
     # Needed when the index file was missing, damaged or older than the catalog.
     engine.restore_missing_documents()

@@ -67,15 +67,108 @@ void write_string(std::ofstream& out, const std::string& s) {
     }
 }
 
-std::string read_string(std::ifstream& in) {
-    uint32_t len = 0;
-    in.read(reinterpret_cast<char*>(&len), sizeof(len));
-    if (!in || len == 0) {
-        return "";
+// Bytes that every document entry and every posting list take in an index file at least.
+constexpr uint64_t kMinDocumentBytes = 4 + 3 * 4 + 4 + 8 + 8 + 1;
+constexpr uint64_t kMinPostingListBytes = 4 + 4 + 4 + 8 + 4;
+
+// Reads an index file. A size larger than the bytes left marks the file as damaged,
+// so a damaged file can never make the loader allocate gigabytes.
+class IndexFileReader {
+public:
+    IndexFileReader(std::ifstream& in, uint64_t size) : in_(in), left_(size) {}
+
+    bool bytes(void* out, uint64_t count) {
+        if (failed_ || count > left_) {
+            failed_ = true;
+            return false;
+        }
+        in_.read(static_cast<char*>(out), static_cast<std::streamsize>(count));
+        left_ -= count;
+        failed_ = !in_;
+        return !failed_;
     }
-    std::string s(len, '\0');
-    in.read(&s[0], len);
-    return s;
+
+    template <typename T>
+    bool value(T& out) {
+        return bytes(&out, sizeof(out));
+    }
+
+    bool text(std::string& out) {
+        uint32_t length = 0;
+        if (!value(length) || !can_hold(length, 1)) {
+            failed_ = true;
+            return false;
+        }
+        out.resize(length);
+        return length == 0 || bytes(out.data(), length);
+    }
+
+    // True if `count` entries of at least `min_bytes` each fit in the bytes left.
+    bool can_hold(uint64_t count, uint64_t min_bytes) const {
+        return !failed_ && count <= left_ / min_bytes;
+    }
+
+private:
+    std::ifstream& in_;
+    uint64_t left_;
+    bool failed_ = false;
+};
+
+// True for well-formed UTF-8, as Python reads it. Every text an index holds is.
+bool is_valid_utf8(const std::string& text) {
+    static const uint32_t kSmallest[] = {0, 0, 0x80, 0x800, 0x10000};
+    size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        const size_t length = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : (lead >> 4) == 0xE ? 3 : (lead >> 3) == 0x1E ? 4 : 0;
+        if (length == 0 || length > text.size() - i) {
+            return false;
+        }
+        uint32_t code_point = length == 1 ? lead : lead & (0x7Fu >> length);
+        for (size_t k = 1; k < length; ++k) {
+            const unsigned char next = static_cast<unsigned char>(text[i + k]);
+            if ((next & 0xC0) != 0x80) {
+                return false;
+            }
+            code_point = (code_point << 6) | (next & 0x3F);
+        }
+        if (code_point < kSmallest[length] || (code_point >= 0xD800 && code_point <= 0xDFFF) || code_point > 0x10FFFF) {
+            return false;
+        }
+        i += length;
+    }
+    return true;
+}
+
+// Files without a checksum may be damaged anywhere, so their posting lists are decoded
+// once on load: afterwards no search can meet a broken list or an unknown document.
+bool postings_are_valid(const std::unordered_map<std::string, CompressedPostingList>& postings,
+                        uint32_t document_count) {
+    try {
+        for (const auto& [term, list] : postings) {
+            if (!is_valid_utf8(term)) {
+                return false;
+            }
+            const uint8_t* data = list.compressed_bytes.data();
+            const size_t size = list.compressed_bytes.size();
+            size_t offset = 0;
+            uint64_t doc_id = 0;
+            for (uint32_t i = 0; i < list.doc_count; ++i) {
+                doc_id += VarIntCodec::decode_uint32(data, size, offset);
+                if (doc_id >= document_count) {
+                    return false;
+                }
+                VarIntCodec::decode_uint32(data, size, offset);
+                VarIntCodec::decode_delta_list(data, size, offset);
+            }
+            if (offset != size || (list.doc_count > 0 && doc_id != list.last_doc_id)) {
+                return false;
+            }
+        }
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+    return true;
 }
 
 // FNV-1a over 8 bytes at a time, mixed so that changes cannot cancel each other out.
@@ -134,11 +227,14 @@ void InvertedIndex::append_posting(CompressedPostingList& list, const Posting& p
 }
 
 std::vector<Posting> InvertedIndex::decode_postings(const CompressedPostingList& list) {
-    std::vector<Posting> result;
-    result.reserve(list.doc_count);
-
     const uint8_t* data = list.compressed_bytes.data();
     const size_t size = list.compressed_bytes.size();
+    // Each posting takes at least three bytes; a larger count means the list is damaged.
+    if (list.doc_count > size / 3) {
+        throw std::runtime_error("Corrupted posting list: more postings than bytes");
+    }
+    std::vector<Posting> result;
+    result.reserve(list.doc_count);
     size_t offset = 0;
     uint32_t prev_doc_id = 0;
 
@@ -1008,34 +1104,33 @@ bool InvertedIndex::write_binary(std::ofstream& out) const {
 }
 
 bool InvertedIndex::load_binary(const std::string& file_path) {
-    std::ifstream in(utf8_to_path(file_path), std::ios::binary);
-    if (!in) {
+    const std::filesystem::path path = utf8_to_path(file_path);
+    std::error_code size_error;
+    const uint64_t file_size = std::filesystem::file_size(path, size_error);
+    std::ifstream in(path, std::ios::binary);
+    if (size_error || !in) {
         return false;
     }
 
     char magic[4] = {0};
-    in.read(magic, 4);
-    if (!in || std::memcmp(magic, kMagicHeader, 4) != 0) {
-        return false;
-    }
-
     uint32_t version = 0;
+    in.read(magic, 4);
     in.read(reinterpret_cast<char*>(&version), sizeof(version));
-    if (!in || version < kOldestReadableVersion || version > kFormatVersion) {
+    if (!in || std::memcmp(magic, kMagicHeader, 4) != 0 || version < kOldestReadableVersion ||
+        version > kFormatVersion) {
         return false;
     }
-    if (version >= 3 && !has_valid_checksum(utf8_to_path(file_path))) {
+    if (version >= 3 && !has_valid_checksum(path)) {
         return false;
     }
+    const uint64_t checksum_bytes = version >= 3 ? sizeof(uint64_t) : 0;
+    IndexFileReader reader(in, file_size - 8 - checksum_bytes);
 
     uint64_t active_docs = 0;
     uint64_t total_tokens = 0;
-    in.read(reinterpret_cast<char*>(&active_docs), sizeof(active_docs));
-    in.read(reinterpret_cast<char*>(&total_tokens), sizeof(total_tokens));
-
     uint32_t doc_table_size = 0;
-    in.read(reinterpret_cast<char*>(&doc_table_size), sizeof(doc_table_size));
-    if (!in) {
+    if (!reader.value(active_docs) || !reader.value(total_tokens) || !reader.value(doc_table_size) ||
+        !reader.can_hold(doc_table_size, kMinDocumentBytes)) {
         return false;
     }
 
@@ -1046,18 +1141,14 @@ bool InvertedIndex::load_binary(const std::string& file_path) {
 
     for (uint32_t i = 0; i < doc_table_size; ++i) {
         DocumentMeta& meta = new_docs[i];
-        in.read(reinterpret_cast<char*>(&meta.doc_id), sizeof(meta.doc_id));
-        meta.path = read_string(in);
-        meta.filename = read_string(in);
-        meta.extension = read_string(in);
-        in.read(reinterpret_cast<char*>(&meta.body_length), sizeof(meta.body_length));
-        in.read(reinterpret_cast<char*>(&meta.mtime_ns), sizeof(meta.mtime_ns));
-        in.read(reinterpret_cast<char*>(&meta.file_size), sizeof(meta.file_size));
         uint8_t deleted_flag = 0;
-        in.read(reinterpret_cast<char*>(&deleted_flag), sizeof(deleted_flag));
+        if (!reader.value(meta.doc_id) || !reader.text(meta.path) || !reader.text(meta.filename) ||
+            !reader.text(meta.extension) || !reader.value(meta.body_length) || !reader.value(meta.mtime_ns) ||
+            !reader.value(meta.file_size) || !reader.value(deleted_flag) || meta.doc_id != i) {
+            return false;
+        }
         meta.is_deleted = (deleted_flag != 0);
-
-        if (!in || meta.doc_id != i) {
+        if (version < 3 && !(is_valid_utf8(meta.path) && is_valid_utf8(meta.filename) && is_valid_utf8(meta.extension))) {
             return false;
         }
         if (meta.is_deleted) {
@@ -1069,32 +1160,35 @@ bool InvertedIndex::load_binary(const std::string& file_path) {
 
     auto read_posting_map = [&](std::unordered_map<std::string, CompressedPostingList>& map) -> bool {
         uint32_t map_size = 0;
-        in.read(reinterpret_cast<char*>(&map_size), sizeof(map_size));
-        if (!in) return false;
+        if (!reader.value(map_size) || !reader.can_hold(map_size, kMinPostingListBytes)) {
+            return false;
+        }
         map.clear();
         map.reserve(map_size);
 
         for (uint32_t i = 0; i < map_size; ++i) {
-            std::string term = read_string(in);
+            std::string term;
             CompressedPostingList plist;
-            in.read(reinterpret_cast<char*>(&plist.doc_count), sizeof(plist.doc_count));
-            in.read(reinterpret_cast<char*>(&plist.last_doc_id), sizeof(plist.last_doc_id));
-            in.read(reinterpret_cast<char*>(&plist.total_frequency), sizeof(plist.total_frequency));
             uint32_t byte_len = 0;
-            in.read(reinterpret_cast<char*>(&byte_len), sizeof(byte_len));
-            if (!in) return false;
+            if (!reader.text(term) || !reader.value(plist.doc_count) || !reader.value(plist.last_doc_id) ||
+                !reader.value(plist.total_frequency) || !reader.value(byte_len) || !reader.can_hold(byte_len, 1)) {
+                return false;
+            }
             plist.compressed_bytes.resize(byte_len);
-            if (byte_len > 0) {
-                in.read(reinterpret_cast<char*>(plist.compressed_bytes.data()), byte_len);
+            if (byte_len > 0 && !reader.bytes(plist.compressed_bytes.data(), byte_len)) {
+                return false;
             }
             map.emplace(std::move(term), std::move(plist));
         }
-        return in.good();
+        return true;
     };
 
     std::unordered_map<std::string, CompressedPostingList> new_exact;
     std::unordered_map<std::string, CompressedPostingList> new_stem;
     if (!read_posting_map(new_exact) || !read_posting_map(new_stem)) {
+        return false;
+    }
+    if (version < 3 && !(postings_are_valid(new_exact, doc_table_size) && postings_are_valid(new_stem, doc_table_size))) {
         return false;
     }
 

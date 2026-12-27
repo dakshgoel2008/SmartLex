@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from smartlex.core.catalog import CatalogDB, is_damage
 from smartlex.core.cpp_core import core as _core
 from smartlex.core.logger import setup_logger
-from smartlex.core.text_extraction import LINE_TIMESTAMP_PATTERN, has_line_timestamps
+from smartlex.core.text_extraction import text_to_index
 
 logger = setup_logger(__name__)
 
@@ -53,13 +53,10 @@ class SmartLexEngine:
         return added
 
     def index_text(self, path: str, text: str, mtime_ns: int, file_size: int) -> int:
-        """Adds a document to the C++ index only. Line timestamps are left out, because they
-        would break up phrases spoken across two lines; snippets still show them.
+        """Adds a document to the C++ index only, without the labels and markers its reader added,
+        such as "[Page 3]" or "[02:18]". Snippets still show them.
         """
-        text = _clean_text(text)
-        if has_line_timestamps(path):
-            text = LINE_TIMESTAMP_PATTERN.sub("", text)
-        return self.native_index.add_document(path, text, mtime_ns, file_size)
+        return self.native_index.add_document(path, text_to_index(path, _clean_text(text)), mtime_ns, file_size)
 
     def add_or_update_document(
         self,

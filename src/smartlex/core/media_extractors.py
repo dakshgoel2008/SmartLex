@@ -6,6 +6,7 @@ import importlib.metadata
 import importlib.util
 import math
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -19,7 +20,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from urllib.parse import unquote
 
 from smartlex.core import fast_speech
 from smartlex.core.config import FAST_SPEECH, load_config
@@ -102,14 +104,55 @@ def _joined_text(elem: ET.Element) -> str:
     return "".join(child.text for child in elem.iter() if child.tag.rsplit("}", 1)[-1] == "t" and child.text)
 
 
+def _related_parts(archive: zipfile.ZipFile, part: str, names: Set[str]) -> Dict[str, Tuple[str, str]]:
+    """Maps the link ids of a part of an Office file to (kind of link, linked part), or {} if
+    there are none or they are damaged. They are kept in "_rels/<part name>.rels" beside the part.
+    """
+    folder, file_name = posixpath.split(part)
+    links_part = posixpath.join(folder, "_rels", file_name + ".rels")
+    related: Dict[str, Tuple[str, str]] = {}
+    if links_part not in names:
+        return related
+    try:
+        for _event, tag, elem in iter_xml(archive, links_part):
+            if tag == "Relationship" and elem.attrib.get("TargetMode") != "External":
+                target = elem.attrib.get("Target", "")
+                target = target[1:] if target.startswith("/") else posixpath.normpath(posixpath.join(folder, target))
+                related[elem.attrib.get("Id", "")] = (elem.attrib.get("Type", "").rsplit("/", 1)[-1], target)
+    except Exception as e:
+        logger.debug(f"Could not read the links of {part}: {e}")
+        return {}
+    return related
+
+
+def _link_id(elem: ET.Element) -> str:
+    """The r:id attribute, which names a link of the part `elem` is in."""
+    return next((value for key, value in elem.attrib.items() if key.endswith("}id")), "")
+
+
+def _elements(archive: zipfile.ZipFile, part: str, names: Set[str], tags: Set[str]) -> List[ET.Element]:
+    """The elements with these names in a small part of an Office file, or [] if it is missing or damaged."""
+    if part not in names:
+        return []
+    try:
+        return [elem for _event, tag, elem in iter_xml(archive, part) if tag in tags]
+    except Exception as e:
+        logger.debug(f"Could not read {part}: {e}")
+        return []
+
+
 def _read_shared_strings(archive: zipfile.ZipFile) -> List[str]:
     """Excel stores each distinct text once, in this table; cells refer to it by number."""
     strings: List[str] = []
     if "xl/sharedStrings.xml" in archive.namelist():
-        for _event, tag, elem in iter_xml(archive, "xl/sharedStrings.xml"):
-            if tag == "si":
-                strings.append(_joined_text(elem))
-                elem.clear()
+        try:
+            for _event, tag, elem in iter_xml(archive, "xl/sharedStrings.xml"):
+                if tag == "si":
+                    strings.append(_joined_text(elem))
+                    elem.clear()
+        except Exception as e:
+            # Cells with texts after the damage stay empty; numbers and the other texts are read.
+            logger.debug(f"Could not read all texts of the workbook: {e}")
     return strings
 
 
@@ -124,6 +167,28 @@ def _cell_text(cell: ET.Element, shared_strings: List[str]) -> str:
     return value
 
 
+def _worksheets(archive: zipfile.ZipFile, names: Set[str]) -> List[Tuple[str, str]]:
+    """(name on the tab, worksheet part) in the order of the tabs. Chart sheets hold no cells."""
+    links = _related_parts(archive, "xl/workbook.xml", names)
+    sheets: Dict[str, str] = {}
+    for number, tab in enumerate(_elements(archive, "xl/workbook.xml", names, {"sheet"}), start=1):
+        if links:
+            kind, part = links.get(_link_id(tab), ("", ""))
+            if kind != "worksheet":
+                continue
+        else:
+            part = f"xl/worksheets/sheet{number}.xml"  # without its links, the nth tab is sheetN
+        if part in names and part not in sheets:
+            sheets[part] = tab.attrib.get("name") or Path(part).stem
+    others = sorted(
+        (name for name in names if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")),
+        key=lambda name: [int(piece) if piece.isdigit() else piece for piece in re.split(r"(\d+)", name)],
+    )
+    for part in others:
+        sheets.setdefault(part, Path(part).stem)
+    return [(name, part) for part, name in sheets.items()]
+
+
 def extract_text_xlsx(file_path: str) -> str:
     """Extracts cell text from an .xlsx workbook, prefixing each sheet with `[Sheet: Name]`."""
     output_sections: List[str] = []
@@ -131,40 +196,28 @@ def extract_text_xlsx(file_path: str) -> str:
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
             shared_strings = _read_shared_strings(zf)
-
-            # Map sheet files ("xl/worksheets/sheet1.xml") to the names shown on the tabs
-            sheet_names: Dict[str, str] = {}
-            if "xl/workbook.xml" in zf.namelist():
-                for _event, tag, elem in iter_xml(zf, "xl/workbook.xml"):
-                    if tag == "sheet":
-                        number = len(sheet_names) + 1
-                        sheet_names[f"xl/worksheets/sheet{number}.xml"] = elem.attrib.get("name", f"Sheet{number}")
-
-            worksheet_files = sorted(
-                (
-                    name
-                    for name in zf.namelist()
-                    if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
-                ),
-                key=lambda name: [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)],
-            )
-            for worksheet_file in worksheet_files:
+            for tab_name, worksheet_file in _worksheets(zf, set(zf.namelist())):
+                if text_length > MAX_SHEET_TEXT_LENGTH:
+                    break
                 rows: List[str] = []
-                for _event, tag, elem in iter_xml(zf, worksheet_file):
-                    if tag != "row":
-                        continue
-                    cells = [
-                        _cell_text(cell, shared_strings) for cell in elem if cell.tag.rsplit("}", 1)[-1] == "c"
-                    ]
-                    row = " | ".join(cell for cell in cells if cell)
-                    elem.clear()
-                    if row:
-                        rows.append(row)
-                        text_length += len(row)
-                    if text_length > MAX_SHEET_TEXT_LENGTH:
-                        break
+                try:
+                    for _event, tag, elem in iter_xml(zf, worksheet_file):
+                        if tag != "row":
+                            continue
+                        cells = [
+                            _cell_text(cell, shared_strings) for cell in elem if cell.tag.rsplit("}", 1)[-1] == "c"
+                        ]
+                        row = " | ".join(cell for cell in cells if cell)
+                        elem.clear()
+                        if row:
+                            rows.append(row)
+                            text_length += len(row)
+                        if text_length > MAX_SHEET_TEXT_LENGTH:
+                            break
+                except Exception as e:
+                    # A damaged sheet keeps the rows read before the damage; the other sheets are read.
+                    logger.debug(f"Could not read all of {worksheet_file} in {file_path}: {e}")
                 if rows:
-                    tab_name = sheet_names.get(worksheet_file, Path(worksheet_file).stem)
                     output_sections.append(f"[Sheet: {tab_name}] " + "\n".join(rows))
 
     except Exception as e:
@@ -173,50 +226,74 @@ def extract_text_xlsx(file_path: str) -> str:
     return "\n\n".join(output_sections)
 
 
+_SLIDE_PART = re.compile(r"ppt/slides/slide(\d+)\.xml")
+
+
+def _slides(archive: zipfile.ZipFile, names: Set[str]) -> List[Tuple[int, str, Optional[str]]]:
+    """(number, slide part, notes part or None) of each slide, in the order of the presentation."""
+    links = _related_parts(archive, "ppt/presentation.xml", names)
+    slide_parts: List[str] = []
+    for slide_id in _elements(archive, "ppt/presentation.xml", names, {"sldId"}) if links else []:
+        kind, part = links.get(_link_id(slide_id), ("", ""))
+        if kind == "slide" and part in names and part not in slide_parts:
+            slide_parts.append(part)
+    if slide_parts:
+        numbered = list(enumerate(slide_parts, start=1))
+    else:
+        # Without the list of slides, the number in a slide's file name is its number.
+        numbered = sorted((int(match.group(1)), name) for name in names if (match := _SLIDE_PART.fullmatch(name)))
+
+    slides = []
+    for number, part in numbered:
+        slide_links = _related_parts(archive, part, names)
+        if slide_links:
+            notes = next((target for kind, target in slide_links.values() if kind == "notesSlide"), None)
+        else:
+            match = _SLIDE_PART.fullmatch(part)
+            notes = f"ppt/notesSlides/notesSlide{match.group(1)}.xml" if match else None
+        slides.append((number, part, notes if notes in names else None))
+    return slides
+
+
+def _paragraph_text(paragraph: ET.Element) -> str:
+    """A paragraph of a slide as it is shown: its runs joined, without the slide number."""
+    pieces: List[str] = []
+    slide_number: Set[ET.Element] = set()
+    for elem in paragraph.iter():
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag == "fld" and elem.attrib.get("type") == "slidenum":
+            slide_number.update(elem.iter())
+        elif tag == "t" and elem.text and elem not in slide_number:
+            pieces.append(elem.text)
+        elif tag == "br":
+            pieces.append(" ")
+    return " ".join("".join(pieces).split())
+
+
+def _slide_paragraphs(archive: zipfile.ZipFile, part: Optional[str]) -> List[str]:
+    """The paragraphs of a slide or notes page, or [] if it is missing or damaged."""
+    if part is None:
+        return []
+    try:
+        root = ET.fromstring(_read_part(archive, part))
+    except Exception as e:
+        logger.debug(f"Could not read {part}: {e}")
+        return []
+    paragraphs = (_paragraph_text(elem) for elem in root.iter() if elem.tag.rsplit("}", 1)[-1] == "p")
+    return [text for text in paragraphs if text]
+
+
 def extract_text_pptx(file_path: str) -> str:
-    """
-    Extracts slide text and speaker notes from a PowerPoint (.pptx) file.
-    Prefixes each slide with `[Slide N]` so search snippets show the exact slide.
+    """Extracts the text and speaker notes of each slide of a PowerPoint (.pptx) file.
+    Each slide starts with `[Slide N]`, so search snippets show the exact slide.
     """
     slide_sections: List[str] = []
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            namelist = set(zf.namelist())
-
-            slide_files = sorted(
-                [
-                    f
-                    for f in namelist
-                    if re.match(r"^ppt/slides/slide\d+\.xml$", f)
-                ],
-                key=lambda x: int(re.search(r"(\d+)", x).group(1)),
-            )
-
-            for slide_file in slide_files:
-                slide_num = int(re.search(r"(\d+)", slide_file).group(1))
-                root = ET.fromstring(_read_part(zf, slide_file))
-
-                texts: List[str] = []
-                for elem in root.iter():
-                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                    if tag == "t" and elem.text and elem.text.strip():
-                        texts.append(elem.text.strip())
-
-                # Also check speaker notes for this slide (`ppt/notesSlides/notesSlideN.xml`)
-                notes_file = f"ppt/notesSlides/notesSlide{slide_num}.xml"
-                if notes_file in namelist:
-                    notes_root = ET.fromstring(_read_part(zf, notes_file))
-                    for elem in notes_root.iter():
-                        tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                        if tag == "t" and elem.text and elem.text.strip():
-                            val = elem.text.strip()
-                            # Ignore standalone slide number placeholders
-                            if val != str(slide_num):
-                                texts.append(val)
-
-                if texts:
-                    slide_sections.append(f"[Slide {slide_num}] " + " ".join(texts))
-
+            for number, slide, notes in _slides(zf, set(zf.namelist())):
+                paragraphs = _slide_paragraphs(zf, slide) + _slide_paragraphs(zf, notes)
+                if paragraphs:
+                    slide_sections.append(f"[Slide {number}] " + " ".join(paragraphs))
     except Exception as e:
         logger.error(f"Error extracting PPTX {file_path}: {e}")
 
@@ -227,85 +304,103 @@ def extract_text_pptx(file_path: str) -> str:
 # and again, which would take hours on a large page.
 _SCRIPT_PATTERN = re.compile(r"<(script|style)\b[^<>]*>.*?(?:</\1[^<>]*>|\Z)", re.DOTALL | re.IGNORECASE)
 _TAG_PATTERN = re.compile(r"<[^<>]+>")
+# Tags that style part of a line, as in "<b>S</b>mart" or "H<sub>2</sub>O". They do not end a word.
+# Links do, as a footnote link right after a word, "word<a>1</a>", must not hide the word.
+_INLINE_TAG_PATTERN = re.compile(
+    r"</?(?:abbr|b|bdi|bdo|big|cite|code|data|dfn|em|font|i|kbd|mark|nobr|s|samp|small|span|strike"
+    r"|strong|sub|sup|time|tt|u|var|wbr)(?=[\s/>])[^<>]*>",
+    re.IGNORECASE,
+)
 
 
 def strip_html(raw_html: str) -> str:
     """Returns the visible text of an HTML page."""
     text = _SCRIPT_PATTERN.sub(" ", raw_html)
+    text = _INLINE_TAG_PATTERN.sub("", text)
     text = _TAG_PATTERN.sub(" ", text)
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
+def _book_contents(archive: zipfile.ZipFile, package: str) -> Tuple[List[str], List[str]]:
+    """The title, authors, description and subjects of an e-book, and its chapters in reading order."""
+    root = ET.fromstring(_read_part(archive, package))
+    details: List[str] = []
+    files: Dict[str, str] = {}
+    chapters: List[str] = []
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag in ("title", "creator", "description", "subject") and elem.text and elem.text.strip():
+            details.append(elem.text.strip())
+        elif tag == "item" and elem.attrib.get("id") and elem.attrib.get("href"):
+            files[elem.attrib["id"]] = elem.attrib["href"]
+        elif tag == "itemref" and elem.attrib.get("idref") in files:
+            chapters.append(files[elem.attrib["idref"]])
+    return details, chapters
+
+
+def _book_part(link: str, folder: str, names: Set[str]) -> Optional[str]:
+    """The part of an e-book that a link in its package file points to. Links can be relative,
+    and spaces and other letters in them are written as "%20" and the like.
+    """
+    for part in (posixpath.join(folder, link), link, posixpath.normpath(posixpath.join(folder, unquote(link)))):
+        if part in names:
+            return part
+    return None
+
+
 def extract_text_epub(file_path: str) -> str:
-    """
-    Extracts book metadata (title, author, description) and full chapter text
-    from an EPUB (.epub) e-book archive.
-    """
+    """Extracts the title, authors and description of an e-book (.epub) and the text of its chapters."""
     sections: List[str] = []
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            namelist = zf.namelist()
+            names = zf.namelist()
+            package = next((name for name in names if name.lower().endswith(".opf")), None)
+            details: List[str] = []
+            links: List[str] = []
+            if package is not None:
+                try:
+                    details, links = _book_contents(zf, package)
+                except Exception as e:
+                    logger.debug(f"Could not read the list of chapters of {file_path}: {e}")
+            if details:
+                sections.append(" — ".join(details))
 
-            # 1. Extract OPF metadata (dc:title, dc:creator, dc:description)
-            opf_files = [f for f in namelist if f.lower().endswith(".opf")]
-            spine_hrefs: List[str] = []
-            opf_dir = ""
-
-            if opf_files:
-                opf_path = opf_files[0]
-                opf_dir = str(Path(opf_path).parent)
-                if opf_dir == ".":
-                    opf_dir = ""
-                opf_root = ET.fromstring(_read_part(zf, opf_path))
-
-                meta_parts: List[str] = []
-                manifest_map: Dict[str, str] = {}
-
-                for elem in opf_root.iter():
-                    tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                    if tag in ("title", "creator", "description", "subject") and elem.text:
-                        meta_parts.append(elem.text.strip())
-                    elif tag == "item":
-                        item_id = elem.attrib.get("id", "")
-                        href = elem.attrib.get("href", "")
-                        if item_id and href:
-                            manifest_map[item_id] = href
-                    elif tag == "itemref":
-                        idref = elem.attrib.get("idref", "")
-                        if idref in manifest_map:
-                            spine_hrefs.append(manifest_map[idref])
-
-                if meta_parts:
-                    sections.append(" — ".join(meta_parts))
-
-            # 2. Read HTML/XHTML chapters in spine order (or fallback to archive order)
-            chapter_files: List[str] = []
-            namelist_set = set(namelist)
-            for href in spine_hrefs:
-                full_href = f"{opf_dir}/{href}".lstrip("/") if opf_dir else href
-                if full_href in namelist_set:
-                    chapter_files.append(full_href)
-                elif href in namelist_set:
-                    chapter_files.append(href)
-
-            if not chapter_files:
-                chapter_files = [
-                    f
-                    for f in namelist
-                    if f.lower().endswith((".xhtml", ".html", ".htm"))
-                    and "nav" not in f.lower()
+            # Chapters in reading order, or else every page of the book in the order stored
+            folder, name_set = posixpath.dirname(package or ""), set(names)
+            chapters = [part for part in (_book_part(link, folder, name_set) for link in links) if part]
+            if not chapters:
+                chapters = [
+                    name for name in names if name.lower().endswith((".xhtml", ".html", ".htm")) and "nav" not in name.lower()
                 ]
 
-            for ch_idx, ch_file in enumerate(chapter_files, start=1):
-                raw_bytes = _read_part(zf, ch_file)
-                ch_text = strip_html(decode_text(raw_bytes))
-                if ch_text:
-                    sections.append(f"[Chapter {ch_idx}] {ch_text}")
+            for number, chapter in enumerate(chapters, start=1):
+                try:
+                    text = strip_html(decode_text(_read_part(zf, chapter)))
+                except Exception as e:
+                    logger.debug(f"Could not read {chapter} of {file_path}: {e}")
+                    continue
+                if text:
+                    sections.append(f"[Chapter {number}] {text}")
 
     except Exception as e:
         logger.error(f"Error extracting EPUB {file_path}: {e}")
 
     return "\n\n".join(sections)
+
+
+_ODF_TEXT = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+# Styles, links and marks inside a paragraph. They do not end a word, as in "Smart<span>Lex</span>".
+_ODF_INLINE_TAGS = {
+    _ODF_TEXT + name
+    for name in (
+        "span", "a", "meta", "soft-page-break", "bookmark", "bookmark-start", "bookmark-end",
+        "reference-mark", "reference-mark-start", "reference-mark-end", "change", "change-start", "change-end",
+        "toc-mark", "toc-mark-start", "toc-mark-end", "alphabetical-index-mark", "alphabetical-index-mark-start",
+        "alphabetical-index-mark-end", "user-index-mark", "user-index-mark-start", "user-index-mark-end",
+    )
+}
+# Document properties that people write. The program name, dates and counts would match many searches.
+_ODF_PROPERTIES = {"title", "subject", "description", "keyword", "creator", "initial-creator", "user-defined"}
 
 
 class _TextCollector:
@@ -315,11 +410,13 @@ class _TextCollector:
         self.pieces: List[str] = []
         self._current: List[str] = []
 
-    def start(self, _tag, _attributes):
-        self._finish_piece()
+    def start(self, tag, _attributes):
+        if tag not in _ODF_INLINE_TAGS:
+            self._finish_piece()
 
-    def end(self, _tag):
-        self._finish_piece()
+    def end(self, tag):
+        if tag not in _ODF_INLINE_TAGS:
+            self._finish_piece()
 
     def data(self, text):
         self._current.append(text)
@@ -335,22 +432,24 @@ class _TextCollector:
 
 
 def extract_text_odf(file_path: str) -> str:
-    """
-    Extracts text from OpenDocument files (.odt, .ods, .odp) via `content.xml`.
-    """
+    """Extracts the properties and the text of OpenDocument files (.odt, .ods, .odp)."""
+    properties: List[str] = []
     collector = _TextCollector()
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            for name in ("meta.xml", "content.xml"):
-                if name in zf.namelist():
-                    parser = ET.XMLParser(target=collector)
-                    with _open_part(zf, name) as part:
-                        while chunk := part.read(1024 * 1024):
-                            parser.feed(chunk)
-                    parser.close()
+            names = set(zf.namelist())
+            for prop in _elements(zf, "meta.xml", names, _ODF_PROPERTIES):
+                if prop.text and prop.text.strip():
+                    properties.append(prop.text.strip())
+            if "content.xml" in names:
+                parser = ET.XMLParser(target=collector)
+                with _open_part(zf, "content.xml") as part:
+                    while chunk := part.read(1024 * 1024):
+                        parser.feed(chunk)
+                parser.close()
     except Exception as e:
         logger.error(f"Error extracting ODF {file_path}: {e}")
-    return " ".join(collector.pieces)
+    return " ".join(properties + collector.pieces)
 
 
 # Image metadata is instant to read; OCR takes seconds per image, so the indexer
@@ -530,6 +629,23 @@ def _installed_rapidocr_version() -> str:
         return "unknown"
 
 
+# Engines are named without their patch release ("3.10.1" -> "3.10"), which only fixes mistakes.
+# Reading every image or recording again for one would take hours, and two installs of SmartLex
+# with different patch releases would read each other's files again at every start.
+_PATCH_RELEASE = re.compile(r"\b(\d+\.\d+)\.\d+\b")
+
+
+def _without_patch_release(name: str) -> str:
+    return _PATCH_RELEASE.sub(r"\1", name)
+
+
+def same_engine(stored: str, current: str) -> bool:
+    """True if a file read by the engine `stored` needs no new reading by `current`.
+    Before 2.3, engine names held the patch release too, as in "rapidocr-3.10.1".
+    """
+    return _without_patch_release(stored) == _without_patch_release(current)
+
+
 def get_ocr_engine_id() -> str:
     """Names the OCR backend run_image_ocr will use, or "" if none.
     Stored per image in the catalog, so images are re-read when it changes.
@@ -537,7 +653,7 @@ def get_ocr_engine_id() -> str:
     if _custom_ocr_backend is not None:
         return "custom"
     if Image is not None and not _rapidocr_failed and _installed_rapidocr_version():
-        return f"rapidocr-{_installed_rapidocr_version()}"
+        return f"rapidocr-{_without_patch_release(_installed_rapidocr_version())}"
     if Image is not None and shutil.which("tesseract"):
         return "tesseract"
     return ""
@@ -730,27 +846,27 @@ def run_image_ocr(file_path: str) -> str:
     if Image is None or not get_ocr_engine_id():
         return ""
 
-    page_texts: List[str] = []
+    page_texts: List[Tuple[int, str]] = []
+    page_count = 0
     try:
         with Image.open(file_path) as img:
             if img.size[0] * img.size[1] > MAX_OCR_PIXELS:
                 return ""
             _reduce_large_jpeg(img)
-            for page in _iter_ocr_pages(img):
+            for page_count, page in enumerate(_iter_ocr_pages(img), start=1):
                 prepared = _prepare_page_for_ocr(page)
                 if prepared is not None:
-                    page_texts.append("\n".join(_ocr_page(prepared)))
+                    page_texts.append((page_count, "\n".join(_ocr_page(prepared))))
     except OSError as e:
         # Missing, unreadable, truncated or not really an image.
         logger.debug(f"Could not read image for OCR {file_path}: {e}")
     except Exception as e:
         logger.warning(f"OCR failed on {file_path}: {e}")
 
-    if len(page_texts) > 1:
-        return "\n".join(
-            f"[Page {number}] {text}" for number, text in enumerate(page_texts, start=1) if text
-        )
-    return page_texts[0] if page_texts else ""
+    # Blank pages are not read, but still count when numbering the pages after them.
+    if page_count > 1:
+        return "\n".join(f"[Page {number}] {text}" for number, text in page_texts if text)
+    return page_texts[0][1] if page_texts else ""
 
 
 def combine_image_text(metadata: str, ocr_text: str) -> str:
@@ -1052,7 +1168,7 @@ def get_asr_engine_id() -> str:
         version = _installed_faster_whisper_version()
         if not version:
             return ""
-        engine = f"faster-whisper-{version}-{settings['ASR_MODEL']}"
+        engine = f"faster-whisper-{_without_patch_release(version)}-{settings['ASR_MODEL']}"
     return f"{engine}-{settings['ASR_LANGUAGE']}" if settings["ASR_LANGUAGE"] else engine
 
 

@@ -38,7 +38,7 @@ from smartlex.gui.icons import LOGO_FILE
 from smartlex.gui.missing_files import MissingFileFinder
 from smartlex.gui.preview_panel import PreviewPanel
 from smartlex.gui.recent_searches import clear_recent_searches, load_recent_searches, remember_search
-from smartlex.gui.result_formatting import build_search_query
+from smartlex.gui.result_formatting import build_search_query, format_clock
 from smartlex.gui.search_widgets import ResultListWidget
 from smartlex.gui.settings_page import SettingsPage
 from smartlex.gui.status_bar import StatusBar
@@ -58,6 +58,11 @@ PREVIEW_DELAY_MS = 60
 
 # Pasting a whole page would otherwise freeze the window while every word is looked up.
 MAX_QUERY_LENGTH = 300
+
+WINDOW_SIZE = (1200, 780)
+MIN_WINDOW_SIZE = (920, 640)
+# Part of the screen the window may take at first; the rest is left for its title bar.
+SCREEN_SHARE = 0.9
 
 
 def _ranking(results):
@@ -107,8 +112,8 @@ class MyWidget(QWidget):
         self.setObjectName("Window")
         self.setWindowTitle("SmartLex")
         self.setWindowIcon(QIcon(str(LOGO_FILE)))
-        self.setMinimumSize(920, 640)
-        self.resize(1200, 780)
+        self.setMinimumSize(*MIN_WINDOW_SIZE)
+        self.resize(*WINDOW_SIZE)
 
         self.header = Header()
         self.header.search_box.clear_clicked.connect(self.clear_search)
@@ -288,6 +293,16 @@ class MyWidget(QWidget):
             self.engine.catalog.forget_interrupted_reads()
         except sqlite3.Error as e:
             logger.warning(f"Could not update the catalog while closing: {e}")
+
+    def fit_to_screen(self):
+        """Opens no larger than the screen, so a small laptop screen shows the whole window."""
+        screen = self.screen()
+        if screen is None:
+            return
+        room = screen.availableGeometry()
+        width, height = int(room.width() * SCREEN_SHARE), int(room.height() * SCREEN_SHARE)
+        self.setMinimumSize(min(MIN_WINDOW_SIZE[0], width), min(MIN_WINDOW_SIZE[1], height))
+        self.resize(min(WINDOW_SIZE[0], width), min(WINDOW_SIZE[1], height))
 
     def bring_to_front(self):
         """Called when SmartLex is started again while this window is open."""
@@ -514,8 +529,12 @@ class MyWidget(QWidget):
     # Result actions
 
     def _open_selected(self, _item=None):
+        """Double click and Enter do what the main button of the preview does."""
         file_path = self.result_list.selected_file_path()
-        if file_path:
+        if not file_path:
+            return
+        self._update_preview()  # it may still show the file selected before
+        if not self.preview.press_main_button(file_path):
             self._open_file(file_path)
 
     def _reveal_selected_result(self):
@@ -542,6 +561,7 @@ class MyWidget(QWidget):
         menu.addSeparator()
         menu.addAction("Copy path").triggered.connect(lambda: self._copy_path(file_path))
         menu.exec_(self.result_list.viewport().mapToGlobal(position))
+        menu.deleteLater()  # a new menu is made for every right click
 
     def _open_file(self, file_path):
         self._run_file_action(file_path, f"Opened {Path(file_path).name}", lambda: open_file_with_default_app(file_path))
@@ -552,8 +572,13 @@ class MyWidget(QWidget):
 
     def _play_file(self, file_path, start_seconds):
         player = find_media_player()
+        if player is None:
+            self._open_file(file_path)  # the player was removed meanwhile
+            return
         self._run_file_action(
-            file_path, f"Playing {Path(file_path).name}", lambda: play_from_time(player, file_path, start_seconds)
+            file_path,
+            f"Playing {Path(file_path).name} from {format_clock(start_seconds)}",
+            lambda: play_from_time(player, file_path, start_seconds),
         )
 
     def _run_file_action(self, file_path, done_message, action):
