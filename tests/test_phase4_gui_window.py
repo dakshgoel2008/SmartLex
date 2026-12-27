@@ -473,18 +473,25 @@ class TestPhase4SearchWindow(unittest.TestCase):
 
         QTimer.singleShot(20, close)
 
-    def test_closed_menus_and_dialogs_do_not_stay_in_memory(self):
-        from smartlex.gui import data_removal
-
+    def test_closed_menus_do_not_stay_in_memory(self):
         self._search("forecast")
         rect = self.window.result_list.visualItemRect(self.window.result_list.item(0))
         for _ in range(3):
             self.close_menu_or_dialog_when_open()
             self.window._show_result_context_menu(rect.center())
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertEqual(self.window.findChildren(QMenu), [])
+
+    # Showing a message box makes Qt 5 on Windows ask for its native window, which the offscreen
+    # platform of these tests does not have. Real windows have one.
+    @unittest.skipIf(sys.platform == "win32", "Qt 5 cannot show a message box on the offscreen platform of Windows")
+    def test_closed_removal_questions_do_not_stay_in_memory(self):
+        from smartlex.gui import data_removal
+
+        for _ in range(3):
             self.close_menu_or_dialog_when_open()
             self.assertIsNone(data_removal.ask_to_remove(self.window))
         self.app.sendPostedEvents(None, QEvent.DeferredDelete)
-        self.assertEqual(self.window.findChildren(QMenu), [])
         self.assertEqual(self.window.findChildren(QMessageBox), [])
 
     def test_enter_opens_selected_result_exactly_once(self):
