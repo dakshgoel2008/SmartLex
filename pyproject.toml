@@ -10,7 +10,7 @@ authors = [
 ]
 description = "A hybrid C++20 + Python desktop search engine with BM25F ranking and multimodal extraction"
 dynamic = ["readme"]  # setup.py makes it from readme.md
-license = "LicenseRef-Proprietary"
+license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 classifiers = [

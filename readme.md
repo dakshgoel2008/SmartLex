@@ -76,4 +76,6 @@ Reading text in a photo takes about 1.6 seconds, and an hour of speech about six
 
 ## License
 
-Copyright (c) 2025 Daksh Goel. All rights reserved. See [LICENSE](https://github.com/dakshgoel2008/SmartLex/blob/main/LICENSE).
+Copyright (c) 2025 Daksh Goel.
+
+SmartLex is free software: you can use, change and share it under the terms of the GNU General Public License, version 3 or any later version. It comes with no warranty. See [LICENSE](https://github.com/dakshgoel2008/SmartLex/blob/main/LICENSE).
