@@ -8,8 +8,8 @@ from smartlex.core.files import is_missing
 from smartlex.core.logger import setup_logger
 from smartlex.core.media_extractors import get_asr_engine_id, get_ocr_engine_id
 from smartlex.core.native_engine import SmartLexEngine, scan_directories
-from smartlex.core.processor import run_asr_pass
-from smartlex.core.text_extraction import extract_text_from_file, is_image_file, is_media_file
+from smartlex.core.processor import read_pdf, run_asr_pass
+from smartlex.core.text_extraction import extract_text_from_file, is_image_file, is_media_file, is_pdf_file
 
 logger = setup_logger(__name__)
 
@@ -333,9 +333,12 @@ class RealTimeFileWatcher:
         if not content_hash:
             return False  # Locked or still in the cloud; the next sync tries again
 
-        ocr_engine = get_ocr_engine_id() if is_image_file(path) else ""
+        ocr_engine = get_ocr_engine_id() if is_image_file(path) or is_pdf_file(path) else ""
         try:
-            text = extract_text_from_file(path, include_asr=False)
+            if is_pdf_file(path):
+                text, ocr_engine = read_pdf(path, ocr_engine, {}, content_hash)
+            else:
+                text = extract_text_from_file(path, include_asr=False)
         except Exception as e:
             logger.error(f"[Watcher] Could not extract text from {path}: {e}")
             text = ""  # Still searchable by name, and not tried again until it changes

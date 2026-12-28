@@ -2,6 +2,7 @@ import concurrent.futures
 import os
 import re
 from collections import Counter
+from contextlib import nullcontext
 from functools import cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -15,6 +16,7 @@ from smartlex.core.media_extractors import (
     combine_image_text,
     get_asr_engine_id,
     get_ocr_engine_id,
+    has_subtitle_tracks,
     lower_thread_priority,
     needs_transcript,
     prepare_asr_model,
@@ -32,9 +34,14 @@ from smartlex.core.text_extraction import (
     LINE_TIMESTAMP_PATTERN,
     PLAIN_TEXT_EXTENSIONS,
     extract_text_from_file,
+    extract_text_pdf,
     has_line_timestamps,
     is_image_file,
     is_media_file,
+    is_pdf_file,
+    is_video_file,
+    ocr_scanned_pdf,
+    read_recording_text,
     text_to_index,
 )
 
@@ -127,6 +134,10 @@ def _with_saved_transcript(engine: SmartLexEngine, record: Record, asr_engine: s
     if transcript is None:
         return record, ""
     text = "\n".join(part for part in (text, transcript) if part)
+    # Before 2.3.1 a video was transcribed even if it had subtitles inside. It keeps the transcript
+    # until the speech pass reads those, which only it does.
+    if is_video_file(path) and has_subtitle_tracks(path):
+        return (path, mtime_ns, file_size, content_hash, text), ""
     return (path, mtime_ns, file_size, content_hash, text), asr_engine
 
 
@@ -198,23 +209,49 @@ def _plan_batches(paths: List[str], crashes: Dict[str, int]) -> List[List[str]]:
     return batches + [[path] for path in paths if path in crashes]
 
 
-def _ocr_image_record(path: str, ocr_text_by_hash: Dict[str, str]) -> Optional[Record]:
-    """Builds the full record (metadata + OCR text) for one image."""
+def read_pdf(path: str, ocr_engine: str, ocr_text_by_hash: Dict[str, str], content_hash: str) -> Tuple[str, str]:
+    """The text of a PDF and the OCR engine that read it: its text, with "", or for a scan the text
+    `ocr_engine` finds. Identical scans, with the same `content_hash`, are read only once.
+    """
+    text = extract_text_pdf(path, include_ocr=False)
+    if text or not ocr_engine:
+        return text, ""
+    if content_hash not in ocr_text_by_hash:
+        ocr_text_by_hash[content_hash] = ocr_scanned_pdf(path)
+    return ocr_text_by_hash[content_hash], ocr_engine
+
+
+def _ocr_record(path: str, ocr_engine: str, ocr_text_by_hash: Dict[str, str]) -> Tuple[Optional[Record], str]:
+    """Builds the full record of an image (metadata + OCR text) or a PDF, and returns it with the
+    OCR engine that read it: "" for a PDF that has text now.
+    """
     stat_info = CatalogDB.stat_file(path)
     if stat_info is None:
-        return None
+        return None, ocr_engine
     mtime_ns, file_size = stat_info
     content_hash = CatalogDB.compute_file_hash(path)
     if not content_hash:
-        return None
+        return None, ocr_engine
+
+    if is_pdf_file(path):
+        text, read_by = read_pdf(path, ocr_engine, ocr_text_by_hash, content_hash)
+        return (path, mtime_ns, file_size, content_hash, text), read_by
 
     # Identical copies of a picture (same bytes) are read only once.
     if content_hash not in ocr_text_by_hash:
         ocr_text_by_hash[content_hash] = run_image_ocr(path)
-    ocr_text = ocr_text_by_hash[content_hash]
+    text = combine_image_text(read_image_metadata(path), ocr_text_by_hash[content_hash])
+    return (path, mtime_ns, file_size, content_hash, text), ocr_engine
 
-    text = combine_image_text(read_image_metadata(path), ocr_text)
-    return (path, mtime_ns, file_size, content_hash, text)
+
+def _waits_for_ocr(path: str, stored_engine: str, has_text: bool, ocr_engine: str) -> bool:
+    """True for an image, or a scan (a PDF without text), that `ocr_engine` has not read."""
+    if same_engine(stored_engine, ocr_engine):
+        return False
+    if is_image_file(path):
+        return True
+    # Only scans are read by OCR, so a PDF read by an OCR engine before is one.
+    return is_pdf_file(path) and (stored_engine != "" or not has_text)
 
 
 def run_ocr_pass(
@@ -224,17 +261,13 @@ def run_ocr_pass(
     on_tier_ready: Optional[Callable[[SmartLexEngine], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
 ) -> int:
-    """OCRs every image in `paths` not yet read by the current engine. Returns the count."""
+    """OCRs every image and scanned PDF in `paths` not yet read by the current engine. Returns the count."""
     ocr_engine = get_ocr_engine_id()
     if not ocr_engine:
         return 0
 
-    stored_engines = engine.catalog.get_ocr_engines()
-    pending = [
-        path
-        for path in paths
-        if is_image_file(path) and path in stored_engines and not same_engine(stored_engines[path], ocr_engine)
-    ]
+    stored = engine.catalog.get_ocr_states()
+    pending = [path for path in paths if path in stored and _waits_for_ocr(path, *stored[path], ocr_engine)]
     if not pending:
         return 0
 
@@ -251,17 +284,19 @@ def run_ocr_pass(
             break
 
         if crashes.get(path, 0) >= MAX_CRASHES:
-            record = _name_only_record(engine, path)
+            record, read_by = _name_only_record(engine, path), ocr_engine
         else:
             with engine.catalog.reading([path]):
-                record = _ocr_image_record(path, ocr_text_by_hash)
+                record, read_by = _ocr_record(path, ocr_engine, ocr_text_by_hash)
         if get_ocr_engine_id() != ocr_engine:
             # The engine failed to start or was swapped. Recording this image as read
             # would stop it from ever being retried, so leave the rest for the next sync.
             logger.warning("OCR engine changed during indexing; remaining images are left for the next sync.")
             break
-        if record is not None:
+        if record is not None and read_by:
             batch.append(record)
+        elif record is not None:
+            engine.add_documents_batch([record])  # a PDF that has text now
         processed += 1
 
         if len(batch) >= OCR_BATCH_SIZE or processed == len(pending):
@@ -297,13 +332,15 @@ def _transcribe_media_record(
     if not content_hash:
         return None
     try:
-        text = extract_text_from_file(path, include_asr=False)
+        # FFmpeg reads the subtitles inside a video in this process, and a damaged file could crash it.
+        with engine.catalog.reading([path]) if is_video_file(path) else nullcontext():
+            text, has_words = read_recording_text(path, thorough=True)
     except Exception as e:
         logger.error(f"Could not extract text from {path}: {e}")
-        text = ""
+        text, has_words = "", False
 
     # Lyrics or subtitles are more accurate than a transcript.
-    if not needs_transcript(path):
+    if has_words:
         return (path, mtime_ns, file_size, content_hash, text)
 
     transcript = engine.catalog.get_transcript(content_hash, asr_engine)
@@ -464,6 +501,15 @@ def _was_transcribed_badly_by_old_version(path: str, version: int, transcript: s
     return minutes > 0 and words < _FEW_WORDS_PER_MINUTE * minutes
 
 
+def _was_transcribed_instead_of_read(path: str, version: int) -> bool:
+    """True if the speech pass of reader `version` transcribed this video, which has subtitles inside
+    that give its words. The speech pass reads them once more."""
+    # Opening a file still in the cloud would download it, and a pipe could wait forever.
+    if version >= 7 or not is_video_file(path) or is_online_only(path) or CatalogDB.stat_file(path) is None:
+        return False
+    return has_subtitle_tracks(path)
+
+
 def _indexed_labels_before_2_3(path: str, read_text: Callable[[], str]) -> bool:
     """True if SmartLex before 2.3 indexed labels or markers its reader added to this file's text,
     such as "page" from "[Page 3]" or "title" from "Title: Harbour Song".
@@ -516,6 +562,7 @@ def process_all_batches(
             _was_misread_by_old_version,
             _was_split_differently_by_old_version,
             _was_transcribed_badly_by_old_version,
+            _was_transcribed_instead_of_read,
         )
     )
     to_index, unchanged, deleted, moved = engine.catalog.detect_moves_and_plan_sync(all_paths)

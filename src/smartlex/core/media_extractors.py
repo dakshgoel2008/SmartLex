@@ -464,6 +464,15 @@ MAX_OCR_TILES = 12
 SIDECAR_MAX_BYTES = 1_000_000
 MAX_SUBTITLE_BYTES = 10_000_000
 
+# Subtitle tracks inside videos: codecs with this property hold text; the others hold pictures,
+# as on DVDs and Blu-rays.
+_TEXT_SUBTITLE_CODEC = 0x20000  # AV_CODEC_PROP_TEXT_SUB
+_FORCED_TRACK = 0x40            # AV_DISPOSITION_FORCED
+_SKIP_STREAM = 48               # AVDISCARD_ALL
+# Styles such as "{\i1}", and the line breaks "\N" and "\n" and hard space "\h" of ASS subtitles
+_ASS_STYLE = re.compile(r"\{[^{}]*\}")
+_ASS_BREAK = re.compile(r"\\[Nnh]")
+
 _rapidocr_engine = None
 _rapidocr_failed = False
 _rapidocr_lock = threading.Lock()
@@ -1354,61 +1363,178 @@ def run_audio_asr(
         return "" if is_damaged_file(e) else None
 
 
-def extract_text_audio(file_path: str, include_asr: bool = True) -> str:
-    """Audio tags and sidecar transcripts, or speech-to-text when `include_asr` and there are none."""
-    parts, has_lyrics = read_tag_lines(file_path)
+def _as_text(value) -> str:
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value or "")
 
-    # Sidecar transcript / lyrics (.srt, .vtt, .lrc)
+
+def _is_dialogue_track(stream) -> bool:
+    """True for a subtitle track of text, unless it is forced: those only translate signs and
+    lines in another language, so they do not give the words of a video."""
+    try:
+        if not stream.codec_context.codec.properties & _TEXT_SUBTITLE_CODEC:
+            return False
+    except Exception:  # no decoder for this track
+        return False
+    try:
+        disposition = stream.disposition
+        forced = int(getattr(disposition, "value", disposition)) & _FORCED_TRACK
+    except Exception:  # PyAV 12 does not tell
+        forced = 0
+    title = _as_text(stream.metadata.get("title", ""))
+    return not forced and "forced" not in title.lower()
+
+
+def _skip_stream(stream) -> None:
+    """Lets the demuxer skip a stream; an MP4 then reads only its subtitles, not the whole file."""
+    try:
+        stream.discard = _SKIP_STREAM
+    except Exception:  # older PyAV
+        pass
+
+
+def _ass_dialogue(event: str) -> str:
+    """The text of a subtitle line that FFmpeg gives as ASS: "ReadOrder,Layer,Style,Name,MarginL,
+    MarginR,MarginV,Effect,Text", or before FFmpeg 3 "Dialogue: Layer,Start,End,Style,...,Text"."""
+    fields = 10 if event.startswith("Dialogue:") else 9
+    parts = event.split(",", fields - 1)
+    return _ASS_BREAK.sub(" ", _ASS_STYLE.sub("", parts[-1])) if len(parts) == fields else ""
+
+
+def _subtitle_line(packet) -> str:
+    """The text of one subtitle packet, or "" for a picture or a packet that clears the screen."""
+    texts = []
+    for decoded in packet.decode():
+        # Older PyAV gives sets of subtitles, newer PyAV the subtitles themselves.
+        for subtitle in decoded.rects if hasattr(decoded, "rects") else (decoded,):
+            kind = _as_text(getattr(subtitle, "type", ""))
+            if kind == "text":
+                texts.append(_as_text(subtitle.text))
+            elif kind == "ass":
+                texts.append(_ass_dialogue(_as_text(subtitle.ass)))
+    return " ".join(_TAG_PATTERN.sub("", " ".join(texts)).split())
+
+
+def has_subtitle_tracks(file_path: str) -> bool:
+    """True if a video has a subtitle track of text inside, found from its header alone."""
+    try:
+        import av  # type: ignore
+
+        with av.open(file_path, metadata_errors="ignore") as container:
+            return any(_is_dialogue_track(stream) for stream in container.streams.subtitles)
+    except Exception:  # no PyAV, or not a readable video
+        return False
+
+
+def read_subtitle_tracks(file_path: str) -> Optional[str]:
+    """The text subtitle tracks inside a video as "[MM:SS] text" lines, one track after the other,
+    or None without PyAV. This can mean reading the whole file.
+    """
+    try:
+        import av  # type: ignore
+    except ImportError:
+        return None
+
+    tracks: Dict[int, List[str]] = {}
+    try:
+        with av.open(file_path, metadata_errors="ignore") as container:
+            streams = [stream for stream in container.streams.subtitles if _is_dialogue_track(stream)]
+            tracks = {stream.index: [] for stream in streams}
+            if not streams:
+                return ""
+            for stream in container.streams:
+                if stream.index not in tracks:
+                    _skip_stream(stream)
+            start = (container.start_time or 0) / av.time_base
+            size = 0
+            for packet in container.demux(streams):
+                if not packet.size:
+                    continue  # the empty packets that end each track
+                try:
+                    line = _subtitle_line(packet)
+                except av.error.FFmpegError:
+                    continue  # one damaged line
+                if not line:
+                    continue
+                timestamp = packet.pts if packet.pts is not None else packet.dts
+                if timestamp is not None and packet.time_base:
+                    line = f"{format_timestamp(float(timestamp * packet.time_base) - start)} {line}"
+                tracks[packet.stream.index].append(line)
+                size += len(line) + 1
+                if size > MAX_SUBTITLE_BYTES:
+                    break
+    except Exception as e:
+        # A damaged or cut off file keeps the lines before the damage.
+        logger.debug(f"Could not read the subtitles inside {file_path}: {e}")
+    return "\n".join(line for lines in tracks.values() for line in lines)
+
+
+def _read_subtitle_track_with_ffmpeg(file_path: str) -> str:
+    """The first subtitle track inside a video, read by the `ffmpeg` command if it is installed."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return ""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-v", "quiet", "-i", str(file_path), "-map", "0:s:0", "-f", "srt", "-"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return parse_subtitle_text(proc.stdout)
+    except Exception:
+        pass
+    return ""
+
+
+def read_audio_text(file_path: str) -> Tuple[str, bool]:
+    """The tags of an audio file and the transcripts or lyrics next to it, and whether its lyrics
+    or those files give its words, so that it needs no transcript."""
+    parts, has_lyrics = read_tag_lines(file_path)
     sidecar_subs = find_and_parse_sidecar_subtitles(file_path)
     if sidecar_subs:
         parts.append(sidecar_subs)
+    return "\n".join(parts), bool(has_lyrics or sidecar_subs)
 
-    if include_asr and not sidecar_subs and not has_lyrics:
-        asr_text = run_audio_asr(file_path)
-        if asr_text:
-            parts.append(asr_text)
 
-    return "\n".join(parts)
+def read_video_text(file_path: str, thorough: bool = False) -> Tuple[str, bool]:
+    """The tags of a video and its subtitles, and whether those give its words, so that it needs no
+    transcript. Only `ffmpeg`, if installed, reads the subtitles inside it, for at most 15 s; with
+    `thorough` PyAV reads them however long that takes, which is still far quicker than transcribing.
+    """
+    parts: List[str] = [f"[Video {Path(file_path).suffix.lstrip('.').upper()}]"]
+    tag_lines, has_lyrics = read_tag_lines(file_path)
+    parts.extend(tag_lines)
+
+    inside = read_subtitle_tracks(file_path) if thorough else None
+    if inside is None:
+        inside = _read_subtitle_track_with_ffmpeg(file_path)
+    if inside:
+        parts.append(inside)
+
+    # Sidecar subtitles (`.srt`, `.vtt`, `.lrc`, including `.en.srt`)
+    sidecar_subs = find_and_parse_sidecar_subtitles(file_path)
+    if sidecar_subs:
+        parts.append(sidecar_subs)
+    return "\n".join(parts), bool(has_lyrics or inside or sidecar_subs)
+
+
+def _with_transcript(file_path: str, text: str, transcribe: bool) -> str:
+    transcript = run_audio_asr(file_path) if transcribe else ""
+    return "\n".join(part for part in (text, transcript) if part)
+
+
+def extract_text_audio(file_path: str, include_asr: bool = True) -> str:
+    """Audio tags and sidecar transcripts, or speech-to-text when `include_asr` and there are none."""
+    text, has_words = read_audio_text(file_path)
+    return _with_transcript(file_path, text, include_asr and not has_words)
 
 
 def extract_text_video(file_path: str, include_asr: bool = True) -> str:
     """Container metadata and subtitles, or speech-to-text when `include_asr` and there are none."""
-    ext = Path(file_path).suffix.lower()
-    parts: List[str] = [f"[Video {ext.lstrip('.').upper()}]"]
-
-    # 1. Tags inside the file, such as the title and lyrics
-    tag_lines, has_lyrics = read_tag_lines(file_path)
-    parts.extend(tag_lines)
-
-    # 2. Extract embedded subtitle track via `ffmpeg` if installed
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin:
-        try:
-            proc = subprocess.run(
-                [ffmpeg_bin, "-v", "quiet", "-i", str(file_path), "-map", "0:s:0", "-f", "srt", "-"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                errors="ignore",
-                timeout=15,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                embedded_srt = parse_subtitle_text(proc.stdout)
-                if embedded_srt:
-                    parts.append(embedded_srt)
-        except Exception:
-            pass
-
-    # 3. Sidecar subtitles (`.srt`, `.vtt`, `.lrc`, including `.en.srt`)
-    sidecar_subs = find_and_parse_sidecar_subtitles(file_path)
-    if sidecar_subs:
-        parts.append(sidecar_subs)
-
-    if include_asr and not sidecar_subs and not has_lyrics:
-        asr_text = run_audio_asr(file_path)
-        if asr_text:
-            parts.append(asr_text)
-
-    return "\n".join(parts)
+    text, has_words = read_video_text(file_path, thorough=include_asr)
+    return _with_transcript(file_path, text, include_asr and not has_words)
 

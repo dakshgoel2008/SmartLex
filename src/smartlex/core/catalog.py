@@ -24,8 +24,8 @@ HASH_SAMPLES = 8
 HASH_SAMPLE_BYTES = 1024 * 1024
 
 # Raise this when files that did not change must be read, indexed or transcribed again after an
-# update. 1 is SmartLex 2.2, 6 is 2.3.
-READER_VERSION = 6
+# update. 1 is SmartLex 2.2, 6 is 2.3.0, 7 is 2.3.1.
+READER_VERSION = 7
 
 
 def is_damage(error: Exception) -> bool:
@@ -168,11 +168,14 @@ class CatalogDB:
         was_misread: Callable[[str, int, Callable[[], str]], bool],
         was_split_differently: Callable[[str, int, Callable[[], str]], bool],
         was_transcribed_badly: Callable[[str, int, str], bool],
+        was_transcribed_instead_of_read: Optional[Callable[[str, int], bool]] = None,
     ) -> List[str]:
         """Makes the next sync read files again that an older version of SmartLex misread, and returns
         the files whose saved text it split into other words. Both functions get the path, the reader
         version that read it and a function returning its text. `was_transcribed_badly` gets the path,
         version and a saved transcript, and true makes the speech pass transcribe that recording again.
+        `was_transcribed_instead_of_read` gets the path and version of a transcribed recording, and true
+        makes the speech pass read it again, keeping its transcript in case it is still needed.
         """
         with self._connect() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -196,6 +199,13 @@ class CatalogDB:
         # does not crash every start.
         with self._connect() as conn:
             self._forget_bad_transcripts(conn, version, was_transcribed_badly)
+        if was_transcribed_instead_of_read is not None:
+            with self._connect() as conn:
+                transcribed = [row[0] for row in conn.execute("SELECT path FROM documents WHERE asr_engine != ''")]
+                conn.executemany(
+                    "UPDATE documents SET asr_engine = '' WHERE path = ?",
+                    [(path,) for path in transcribed if was_transcribed_instead_of_read(path, version)],
+                )
         return split_differently
 
     def _forget_bad_transcripts(
@@ -469,6 +479,12 @@ class CatalogDB:
         """Returns {path: ocr_engine} for every cataloged file."""
         with self._connect() as conn:
             return dict(conn.execute("SELECT path, ocr_engine FROM documents").fetchall())
+
+    def get_ocr_states(self) -> Dict[str, Tuple[str, bool]]:
+        """Returns {path: (ocr_engine, has_text)} for every cataloged file."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT path, ocr_engine, length(compressed_text) > 0 FROM documents")
+            return {path: (ocr_engine, bool(has_text)) for path, ocr_engine, has_text in rows}
 
     def get_asr_engines(self, skip_unread: bool = False) -> Dict[str, str]:
         """Returns {path: asr_engine} for every cataloged file, or only those the speech pass read."""

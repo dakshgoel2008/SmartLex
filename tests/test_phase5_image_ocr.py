@@ -13,7 +13,7 @@ from unittest import mock
 
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
-from smartlex.core import media_extractors, processor
+from smartlex.core import media_extractors, processor, text_extraction
 from smartlex.core.catalog import CatalogDB
 from smartlex.core.files import write_path_list
 from smartlex.core.media_extractors import (
@@ -515,6 +515,127 @@ class TestTwoPhaseIndexing(ImageTestCase):
         register_ocr_backend(None)
         with mock.patch.object(processor, "get_ocr_engine_id", return_value=""):
             self.assertEqual(run_ocr_pass(self.engine, [str(path)]), 0)
+
+
+def write_scan(path: Path, pages, size=(620, 877), resolution=75.0) -> Path:
+    """Writes a scanned PDF: pictures of pages, without text. Each item of `pages` is the line
+    drawn on that page, "" for a blank page."""
+    images = []
+    for line in pages:
+        image = Image.new("RGB", size, "white")
+        if line:
+            ImageDraw.Draw(image).text((40, 40), line, fill="black", font=ImageFont.load_default(size=30))
+        images.append(image)
+    images[0].save(path, save_all=True, append_images=images[1:], resolution=resolution)
+    return path
+
+
+class TestScannedPdfs(ImageTestCase):
+    """A PDF without text is a scan. OCR reads it after the contents of the other files."""
+
+    def setUp(self):
+        super().setUp()
+        self.ocr_calls = []
+        self.notes = self.root / "notes.txt"
+        self.notes.write_text("harbour committee", encoding="utf-8")
+        register_ocr_backend(self.fake_ocr)
+
+    def fake_ocr(self, path):
+        """Reads a page as "text on page", or nothing if it is blank."""
+        self.ocr_calls.append((path, self.engine.search_paths("harbour")))
+        with Image.open(path) as page:
+            return "" if page.convert("L").getextrema()[0] == 255 else "invoice total"
+
+    def sync(self, paths):
+        process_all_batches([self.write_batch_file(paths)], engine=self.engine)
+
+    def test_scans_are_read_after_the_contents_of_the_other_files(self):
+        scan = write_scan(self.root / "scan.pdf", ["invoice"])
+        self.sync([scan, self.notes])
+        self.assertEqual([found for _path, found in self.ocr_calls], [[str(self.notes)]])
+        hits = self.engine.search("invoice total")
+        self.assertEqual([hit["path"] for hit in hits], [str(scan)])
+        self.assertEqual(hits[0]["snippet"], "[Page 1] invoice total")
+        self.assertEqual(self.engine.catalog.get_ocr_states()[str(scan)], ("custom", True))
+
+        self.sync([scan, self.notes])
+        self.assertEqual(len(self.ocr_calls), 1)
+
+    def test_pdfs_with_text_are_not_read_by_ocr(self):
+        from test_phase3_multimodal import write_pdf
+
+        report = self.root / "report.pdf"
+        write_pdf(report, [["quarterly report"]])
+        self.sync([report])
+        self.assertEqual(self.ocr_calls, [])
+        self.assertEqual(self.engine.catalog.get_ocr_states()[str(report)], ("", True))
+
+    def test_only_a_new_ocr_engine_reads_a_scan_again(self):
+        from test_phase3_multimodal import write_pdf
+
+        scan = write_scan(self.root / "scan.pdf", ["invoice"])
+        report = self.root / "report.pdf"
+        write_pdf(report, [["quarterly report"]])
+        self.sync([scan, report])
+        self.sync([scan, report])
+        self.assertEqual(len(self.ocr_calls), 1)
+
+        # As read by an older engine; process_files_parallel marks every file it reads so.
+        with self.engine.catalog._connect() as conn:
+            conn.execute("UPDATE documents SET ocr_engine = 'rapidocr-3.9'")
+        self.sync([scan, report])
+        self.assertEqual(len(self.ocr_calls), 2)
+        self.assertEqual(self.engine.catalog.get_ocr_states()[str(report)], ("", True))
+        self.assertEqual(self.engine.search_paths("quarterly"), [str(report)])
+
+    def test_blank_pages_keep_the_numbers_of_the_pages_after_them(self):
+        scan = write_scan(self.root / "scan.pdf", ["first", "", "third"])
+        self.sync([scan])
+        self.assertEqual(
+            self.engine.catalog.get_document_text(str(scan)), "[Page 1] invoice total\n[Page 3] invoice total"
+        )
+
+    def test_scan_saved_while_running_is_read_at_once(self):
+        from test_phase3_multimodal import write_pdf
+
+        scan = write_scan(self.root / "scan.pdf", ["invoice"])
+        report = self.root / "report.pdf"
+        write_pdf(report, [["quarterly report"]])
+        watcher = RealTimeFileWatcher(self.engine, [str(self.root)], [".pdf"])
+        self.assertTrue(watcher._index_file(str(scan)))
+        self.assertTrue(watcher._index_file(str(report)))
+        self.assertEqual(len(self.ocr_calls), 1)
+        self.assertEqual(self.engine.search_paths("invoice"), [str(scan)])
+        self.assertEqual(self.engine.catalog.get_ocr_states()[str(scan)], ("custom", True))
+        self.assertEqual(self.engine.catalog.get_ocr_states()[str(report)], ("", True))
+
+        self.sync([scan, report])
+        self.assertEqual(len(self.ocr_calls), 1)
+
+    def test_scans_are_read_without_pdftoppm(self):
+        scan = write_scan(self.root / "scan.pdf", ["invoice"])
+        with mock.patch("smartlex.core.text_extraction.shutil.which", return_value=None):
+            self.sync([scan])
+        self.assertEqual(self.engine.search_paths("invoice"), [str(scan)])
+
+    def test_a_poster_is_drawn_small_enough_for_ocr(self):
+        # 620 x 877 dots at 2 per inch: a page of 310 x 438 inches, 1 GB as a picture at 150 dpi
+        scan = write_scan(self.root / "poster.pdf", ["invoice"], resolution=2.0)
+        sizes = []
+
+        def measure(path):
+            with Image.open(path) as page:
+                sizes.append(page.size)
+            return "invoice total"
+
+        register_ocr_backend(measure)
+        self.sync([scan])
+        self.assertEqual(len(sizes), 1)
+        width, height = sizes[0]
+        # Rounding adds a row and a column at most.
+        self.assertLessEqual(width * height, text_extraction.MAX_OCR_PDF_PIXELS + width + height + 1)
+        self.assertGreater(width * height, text_extraction.MAX_OCR_PDF_PIXELS * 0.9)
+        self.assertEqual(self.engine.search_paths("invoice"), [str(scan)])
 
 
 class TestIndexRecovery(ImageTestCase):

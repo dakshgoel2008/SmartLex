@@ -1,4 +1,4 @@
-"""Builds small audio files with tags byte by byte, for the tests of the tag reader."""
+"""Builds small audio and video files with tags, for the tests of the readers."""
 
 from typing import List, Sequence, Tuple
 
@@ -129,3 +129,53 @@ def m4a(items: List[Tuple[bytes, str]], audio_bytes: int = 1000, quicktime_meta:
     moov = mp4_box(b"moov", mvhd + mp4_box(b"udta", meta))
     mdat = b"\x00\x00\x00\x01mdat" + (16 + audio_bytes).to_bytes(8, "big") + b"\x00" * audio_bytes
     return mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00M4A isom") + mdat + moov
+
+
+# The encoders of SRT and MP4 subtitles take their styles from this.
+_SUBTITLE_STYLES = (
+    b"[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n"
+    b"Style: Default,Arial,16\n\n[Events]\nFormat: Layer, Start, End, Style, Text\n"
+)
+
+
+def video_with_subtitles(path, tracks: Sequence[Tuple[Sequence[Tuple[int, str]], bool]], seconds: int = 4):
+    """Writes a video file of silence with subtitle tracks inside, each given as a list of
+    (milliseconds, text) lines and whether it is forced. MP4 files get MP4 subtitles, others SRT.
+    """
+    import fractions
+
+    import av
+    import numpy as np
+
+    mp4 = str(path).endswith((".mp4", ".m4v", ".mov"))
+    with av.open(str(path), "w") as container:
+        sound = container.add_stream("aac" if mp4 else "flac", rate=16000)
+        sound.layout = "mono"
+        streams = []
+        for _lines, forced in tracks:
+            stream = container.add_stream("mov_text" if mp4 else "subrip")
+            stream.time_base = fractions.Fraction(1, 1000)
+            stream.codec_context.subtitle_header = _SUBTITLE_STYLES
+            if forced:
+                stream.disposition = av.stream.Disposition.forced
+            streams.append(stream)
+        # Second by second, sound and subtitles mixed as in real files.
+        lines = sorted((milliseconds, index, text) for index, (cues, _) in enumerate(tracks) for milliseconds, text in cues)
+        for second in range(seconds + 1):
+            frame = None
+            if second < seconds:
+                frame = av.AudioFrame.from_ndarray(np.zeros((1, 16000), dtype=np.int16), format="s16", layout="mono")
+                frame.sample_rate = 16000
+                frame.pts = second * 16000
+            for packet in sound.encode(frame):
+                container.mux(packet)
+            while lines and (lines[0][0] < (second + 1) * 1000 or frame is None):
+                milliseconds, index, text = lines.pop(0)
+                data = text.encode("utf-8")
+                packet = av.Packet(len(data).to_bytes(2, "big") + data if mp4 else data)
+                packet.stream = streams[index]
+                packet.pts = packet.dts = milliseconds
+                packet.duration = 900
+                packet.time_base = streams[index].time_base
+                container.mux(packet)
+    return path

@@ -1,4 +1,6 @@
 import atexit
+import math
+import os
 import re
 import shutil
 import subprocess
@@ -6,6 +8,7 @@ import tempfile
 import threading
 import zipfile
 from pathlib import Path
+from typing import Any, Optional, Tuple
 
 from smartlex.core.files import decode_text
 from smartlex.core.logger import setup_logger
@@ -17,8 +20,11 @@ from smartlex.core.media_extractors import (
     extract_text_pptx,
     extract_text_video,
     extract_text_xlsx,
+    get_ocr_engine_id,
     iter_xml,
+    read_audio_text,
     read_subtitle_file,
+    read_video_text,
     run_image_ocr,
     strip_html,
 )
@@ -52,12 +58,16 @@ else:
 _PDF_TEXT_FIXES = {code: " " for code in range(32) if chr(code) not in "\t\n"}
 _PDF_TEXT_FIXES.update({ord("\r"): "\n", 0xFFFE: "-"})
 
+# A scan, a PDF without text, is read with OCR: its first pages, drawn at this resolution.
+MAX_OCR_PDF_PAGES = 10
+OCR_PDF_DPI = 150
+# A poster is drawn smaller. OCR shrinks a larger picture anyway, unless it is long and narrow
+# like a receipt, and those stay below this.
+MAX_OCR_PDF_PIXELS = 20_000_000
 
-def _ocr_scanned_pdf_pages(file_path: str, max_pages: int = 10) -> str:
-    """
-    If a PDF contains scanned images with zero digital text, renders pages to PNG
-    via `pdftoppm` (if available) and runs OCR on each page.
-    """
+
+def _ocr_pdf_pages_with_pdftoppm(file_path: str, max_pages: int) -> str:
+    """Renders the first pages of a PDF with the `pdftoppm` command, if installed, and reads them with OCR."""
     pdftoppm_bin = shutil.which("pdftoppm")
     if not pdftoppm_bin:
         return ""
@@ -71,7 +81,7 @@ def _ocr_scanned_pdf_pages(file_path: str, max_pages: int = 10) -> str:
                     pdftoppm_bin,
                     "-png",
                     "-r",
-                    "150",
+                    str(OCR_PDF_DPI),
                     "-l",
                     str(max_pages),
                     str(file_path),
@@ -92,6 +102,72 @@ def _ocr_scanned_pdf_pages(file_path: str, max_pages: int = 10) -> str:
     return "\n".join(ocr_pages)
 
 
+def _open_pdf(handle):
+    """Opens a PDF. Call with _pdf_lock held."""
+    global _exit_wait_registered
+    pdf = pypdfium2.PdfDocument(handle)
+    if not _exit_wait_registered:
+        # At exit, pypdfium2 also closes PDFs that are still open, through a hook that its
+        # first PDF registers. Registered after that, this runs before it.
+        atexit.register(_stop_pdf_reading_at_exit)
+        _exit_wait_registered = True
+    return pdf
+
+
+def _render_pdf_page(file_path: str, index: int) -> Tuple[int, Optional[Any]]:
+    """Returns the number of pages of a PDF and a picture of page `index`, or None if there is no
+    such page. The PDF is opened for each page, so that other PDFs can be read in between."""
+    with open(file_path, "rb") as handle, _pdf_lock:
+        pdf = _open_pdf(handle)
+        try:
+            page_count = len(pdf)
+            if index >= page_count:
+                return page_count, None
+            page = pdf[index]
+            try:
+                width, height = page.get_size()
+                scale = min(OCR_PDF_DPI / 72, math.sqrt(MAX_OCR_PDF_PIXELS / max(1.0, width * height)))
+                bitmap = page.render(scale=scale)
+                try:
+                    return page_count, bitmap.to_pil().convert("RGB")  # a copy that outlives the bitmap
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        finally:
+            pdf.close()
+
+
+def ocr_scanned_pdf(file_path: str, max_pages: int = MAX_OCR_PDF_PAGES) -> str:
+    """Reads the first pages of a PDF without text, a scan, with OCR as "[Page N] text" lines."""
+    if not get_ocr_engine_id():
+        return ""
+    if pypdfium2 is None:
+        return _ocr_pdf_pages_with_pdftoppm(file_path, max_pages)
+
+    pages = []
+    index, page_count = 0, 1
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            picture_path = os.path.join(folder, "page.png")
+            while index < min(page_count, max_pages):
+                try:
+                    page_count, picture = _render_pdf_page(file_path, index)
+                except Exception as e:
+                    logger.debug(f"Could not draw page {index + 1} of {file_path}: {e}")
+                    picture = None
+                index += 1
+                if picture is not None:
+                    picture.save(picture_path, compress_level=1)
+                    picture = None  # a large page takes much memory
+                    text = run_image_ocr(picture_path)
+                    if text:
+                        pages.append(f"[Page {index}] {text}")
+    except Exception as e:
+        logger.debug(f"Could not read the scanned PDF {file_path}: {e}")
+    return "\n".join(pages)
+
+
 def _read_pdf_page(pdf, index: int) -> str:
     page = pdf[index]
     try:
@@ -106,16 +182,10 @@ def _read_pdf_page(pdf, index: int) -> str:
 
 def _read_pdf_pages(file_path: str) -> list:
     """Text of each page. A page that cannot be read is left empty."""
-    global _exit_wait_registered
     pages = []
     # Python opens the file, so any path that Python can open works on every system.
     with open(file_path, "rb") as handle, _pdf_lock:
-        pdf = pypdfium2.PdfDocument(handle)
-        if not _exit_wait_registered:
-            # At exit, pypdfium2 also closes PDFs that are still open, through a hook that its
-            # first PDF registers. Registered after that, this runs before it.
-            atexit.register(_stop_pdf_reading_at_exit)
-            _exit_wait_registered = True
+        pdf = _open_pdf(handle)
         try:
             for index in range(len(pdf)):
                 try:
@@ -128,8 +198,17 @@ def _read_pdf_pages(file_path: str) -> list:
     return pages
 
 
-def extract_text_pdf(file_path: str) -> str:
-    """Extracts PDF text with `[Page N]` markers, falling back to pdftotext, then OCR."""
+def extract_text_pdf(file_path: str, include_ocr: bool = True) -> str:
+    """Extracts PDF text with `[Page N]` markers. A scan, a PDF without text, is read with OCR
+    when `include_ocr`."""
+    text = _read_pdf_text(file_path)
+    if text or not include_ocr:
+        return text
+    return ocr_scanned_pdf(file_path)
+
+
+def _read_pdf_text(file_path: str) -> str:
+    """The text of a PDF with `[Page N]` markers, read by PDFium or else by `pdftotext`."""
     if pypdfium2 is not None:
         try:
             pages = _read_pdf_pages(file_path)
@@ -168,9 +247,7 @@ def extract_text_pdf(file_path: str) -> str:
                     return "\n".join(pages_out)
         except Exception as e:
             logger.error(f"Error running pdftotext on {file_path}: {e}")
-
-    # Scanned PDF fallback (if digital text extraction yielded nothing)
-    return _ocr_scanned_pdf_pages(file_path)
+    return ""
 
 
 # The parts of a Word file that hold its text. Templates in word/glossary/ are not part of it.
@@ -285,6 +362,14 @@ def is_image_file(file_path: str) -> bool:
     return Path(file_path).suffix.lower() in IMAGE_EXTENSIONS
 
 
+def is_pdf_file(file_path: str) -> bool:
+    return Path(file_path).suffix.lower() == ".pdf"
+
+
+def is_video_file(file_path: str) -> bool:
+    return Path(file_path).suffix.lower() in VIDEO_EXTENSIONS
+
+
 def is_media_file(file_path: str) -> bool:
     ext = Path(file_path).suffix.lower()
     return ext in AUDIO_EXTENSIONS or ext in VIDEO_EXTENSIONS
@@ -330,15 +415,25 @@ def text_to_index(file_path: str, text: str) -> str:
     return text
 
 
+def read_recording_text(file_path: str, thorough: bool = False) -> Tuple[str, bool]:
+    """The text of an audio or video file without speech-to-text, and whether its lyrics or
+    subtitles give its words, so that it needs no transcript. See read_video_text for `thorough`.
+    """
+    if is_video_file(file_path):
+        return read_video_text(file_path, thorough)
+    return read_audio_text(file_path)
+
+
 def extract_text_from_file(
     file_path: str, include_ocr: bool = True, include_asr: bool = True
 ) -> str:
     """Extracts searchable text from any supported file type.
-    Without OCR or ASR, images and audio/video return only their metadata and sidecars.
+    Without OCR or ASR, images and audio/video return only their metadata and sidecars, and
+    scanned PDFs nothing.
     """
     ext = Path(file_path).suffix.lower()
     if ext == ".pdf":
-        return extract_text_pdf(file_path)
+        return extract_text_pdf(file_path, include_ocr=include_ocr)
     if ext == ".docx":
         return extract_text_docx(file_path)
     if ext == ".xlsx":

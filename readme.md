@@ -21,9 +21,9 @@ smartlex
 
 Leave out `[audio]` if you don't need to search recordings and videos by what is said in them.
 
-You can search right away. File names come first, then what's inside your files, then text in photos and spoken words. New, edited and moved files are picked up while the app is open.
+You can search right away. File names come first, then what's inside your files, then text in photos and scanned PDFs, then spoken words. New, edited and moved files are picked up while the app is open.
 
-**Spoken words** are off at first. Turn on "Search spoken words" in Settings, and SmartLex downloads a speech model once (up to 900 MB for the default one). It understands Hindi, English and 24 other European languages. Playing from the exact second needs VLC or mpv.
+**Spoken words** are off at first. Turn on "Search spoken words" in Settings, and SmartLex downloads a speech model once (up to 900 MB for the default one). It understands Hindi, English and 24 other European languages. Recordings with subtitles or lyrics, inside them or in a file next to them, are searched by those instead. Playing from the exact second needs VLC or mpv.
 
 ## Search tips
 

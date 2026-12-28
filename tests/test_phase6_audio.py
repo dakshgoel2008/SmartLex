@@ -23,6 +23,7 @@ from media_samples import (
     id3_tag,
     m4a,
     text_frame,
+    video_with_subtitles,
     vorbis_comments,
 )
 from smartlex.core import config, fast_speech, media_extractors, processor
@@ -216,6 +217,80 @@ class TestAsrPass(AudioTestCase):
 
         self.assertEqual(self.transcribed, [])
         self.assertEqual(self.search_paths("planning meeting"), [str(wav)])
+
+
+requires_pyav = unittest.skipUnless(importlib.util.find_spec("av"), "PyAV writes the videos")
+
+
+@requires_pyav
+class TestSubtitlesInsideVideos(AudioTestCase):
+    """Subtitles inside a video give its words, so it is not transcribed."""
+
+    LINES = [(2000, "welcome to the planning meeting"), (65_000, "the quarterly budget")]
+
+    def test_videos_with_subtitles_inside_are_not_transcribed(self):
+        for name in ("talk.mkv", "talk.mp4"):
+            with self.subTest(name=name):
+                video = video_with_subtitles(self.root / name, [(self.LINES, False)], seconds=66)
+                self.sync([video])
+                self.assertEqual(self.transcribed, [])
+                self.assertEqual(self.search_paths('"planning meeting"'), [str(video)])
+                hits = self.engine.search("quarterly budget")
+                self.assertTrue(hits[0]["snippet"].startswith("[01:05] the quarterly budget"), hits[0]["snippet"])
+                self.assertEqual(self.engine.catalog.get_asr_engines()[str(video)], "custom")
+
+                self.sync([video])
+                self.assertEqual(self.transcribed, [])
+
+    def test_a_forced_track_alone_does_not_give_the_words(self):
+        video = video_with_subtitles(self.root / "film.mkv", [([(1000, "Bonjour")], True)])
+        both = video_with_subtitles(
+            self.root / "both.mkv", [([(1000, "Bonjour")], True), ([(1000, "hello everyone")], False)]
+        )
+        self.sync([video, both])
+        self.assertEqual(self.transcribed, [str(video)])
+        self.assertEqual(self.search_paths("hello"), [str(both)])
+        self.assertEqual(self.search_paths("bonjour"), [])
+
+    def test_lines_lose_their_styles(self):
+        video = video_with_subtitles(
+            self.root / "styled.mkv", [([(1000, "<i>quoted</i> words"), (2000, "budget<b>ary</b> talk")], False)]
+        )
+        self.assertEqual(
+            media_extractors.read_subtitle_tracks(str(video)), "[00:01] quoted words\n[00:02] budgetary talk"
+        )
+
+    def test_a_cut_off_video_keeps_the_lines_before_the_cut(self):
+        lines = [(1000 * second, f"line {second}") for second in range(1, 60)]
+        video = video_with_subtitles(self.root / "long.mkv", [(lines, False)], seconds=60)
+        data = video.read_bytes()
+        video.write_bytes(data[: len(data) // 2])
+        found = media_extractors.read_subtitle_tracks(str(video)).splitlines()
+        self.assertTrue(found and found == [f"[00:{second:02d}] line {second}" for second in range(1, len(found) + 1)])
+
+    def test_videos_without_subtitles_and_damaged_files_have_none(self):
+        silent = video_with_subtitles(self.root / "silent.mkv", [])
+        damaged = self.root / "damaged.mkv"
+        damaged.write_bytes(b"\x1a\x45\xdf\xa3" + bytes(range(256)) * 40)
+        for path in (silent, damaged, self.root / "missing.mkv"):
+            with self.subTest(path=path.name):
+                self.assertEqual(media_extractors.read_subtitle_tracks(str(path)), "")
+        self.sync([silent, damaged])
+        self.assertEqual(sorted(self.transcribed), sorted([str(silent), str(damaged)]))
+
+    def test_reading_the_subtitles_inside_is_noted_for_crashes(self):
+        video = video_with_subtitles(self.root / "talk.mkv", [(self.LINES, False)])
+        with mock.patch.object(processor, "get_asr_engine_id", return_value=""):
+            self.sync([video])
+
+        class Crash(BaseException):
+            """Stands in for the sudden end of the process."""
+
+        with mock.patch.object(CatalogDB, "forget_interrupted_reads"), mock.patch.object(
+            media_extractors, "read_subtitle_tracks", side_effect=Crash
+        ), self.assertRaises(Crash):
+            self.sync([video])
+        self.assertEqual(self.engine.catalog.get_interrupted_reads(), {str(video): 1})
 
 
 class TestWatcherSpeechPass(AudioTestCase):
@@ -737,6 +812,43 @@ class TestUpdateFromOlderVersions(AudioTestCase):
         with mock.patch.object(processor, "_extract_contents", wraps=processor._extract_contents) as extract:
             self.sync([song, talk, clean])
         extract.assert_not_called()
+
+    @requires_pyav
+    def test_videos_transcribed_before_2_3_1_are_read_for_their_subtitles_once(self):
+        video = video_with_subtitles(self.root / "talk.mkv", [([(2000, "welcome to the planning meeting")], False)])
+        plain = video_with_subtitles(self.root / "plain.mkv", [])
+        self.save_as_before(video, "[Video MKV]")
+        self.save_as_before(plain, "[Video MKV]")
+        conn = sqlite3.connect(self.engine.catalog.db_path)
+        conn.execute("PRAGMA user_version = 6")
+        conn.close()
+
+        with mock.patch.object(processor, "_extract_contents", wraps=processor._extract_contents) as extract:
+            # Without speech-to-text, the video keeps its transcript.
+            with mock.patch.object(processor, "get_asr_engine_id", return_value=""):
+                self.sync([video, plain])
+            self.assertEqual(sorted(self.search_paths("approved")), sorted([str(video), str(plain)]))
+
+            self.sync([video, plain])
+            self.assertEqual(self.transcribed, [])
+            self.assertEqual(self.search_paths('"planning meeting"'), [str(video)])
+            self.assertEqual(self.search_paths("approved"), [str(plain)])
+            self.assertEqual(self.engine.catalog.get_asr_engines(), {str(video): "custom", str(plain): "custom"})
+
+            self.sync([video, plain])
+            self.assertEqual(self.transcribed, [])
+        extract.assert_not_called()
+
+    @requires_pyav
+    def test_a_video_whose_old_transcript_comes_back_is_read_for_its_subtitles(self):
+        video = video_with_subtitles(self.root / "talk.mkv", [([(2000, "welcome to the planning meeting")], False)])
+        self.save_as_before(video, "[Video MKV]")
+        self.sync([video])
+        os.utime(video, ns=(1, 1))  # touched, not changed: its old transcript still fits it
+        self.sync([video])
+        self.assertEqual(self.transcribed, [])
+        self.assertEqual(self.search_paths('"planning meeting"'), [str(video)])
+        self.assertEqual(self.search_paths("approved"), [])
 
 
 # The length of a recording is read with PyAV.
